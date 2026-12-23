@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.ps1 | iex
 Both need [Node.js](https://nodejs.org) 18 or newer. On Windows, `winget install OpenJS.NodeJS.LTS` installs it.
 
 `subhub install` does six things:
-- puts `subhub` in `~/.local/bin`
+- puts `subhub` in `~/.local/bin`, and a copy of the plugin in `~/.subhub/plugin` for connecting agents later
 - finds every AI account you're signed in to
 - installs the plugin into each agent that's installed
 - adds one permission rule per agent, so the agent can run `subhub` without asking
@@ -224,7 +224,7 @@ SubHub talks to Ollama's API (`OLLAMA_HOST`, local or remote). It doesn't use `o
 
 | Model reports | SubHub does |
 |---|---|
-| `tools` | Runs the model as a full agent: read/write files, list folders, run commands, plus Ollama `web_search`/`web_fetch` when `OLLAMA_API_KEY` is set |
+| `tools` | Runs the model as a full agent: read, edit and write files, list folders, run commands, plus Ollama `web_search`/`web_fetch` when `OLLAMA_API_KEY` is set |
 | `vision` | Attaches image files named in the brief |
 | `audio` | Transcribes `.wav` files named in the brief (`/v1/audio/transcriptions`) |
 | `thinking` | Turns thinking on (`SUBHUB_OLLAMA_THINK=low\|medium\|high\|false` to change it); only the answer is returned |
@@ -262,6 +262,7 @@ plugins/subhub/
   hooks/hooks.json                Claude Code: the redirect hook (subhub hook pretool)
   bin/subhub.mjs                  the engine (Node.js 18+, built-in modules only)
   bin/subhub, bin/subhub.cmd      launchers for macOS/Linux and Windows
+test/safety.mjs                   fast checks for lost data and wrong accounts (seconds)
 test/smoke.mjs                    test against stand-in CLIs and a stand-in Ollama (CI: macOS, Linux, Windows)
 install.sh, install.ps1           one-line installers (macOS/Linux, Windows)
 SubHub/, SubHub.xcodeproj         optional macOS app (setup, switches and status)

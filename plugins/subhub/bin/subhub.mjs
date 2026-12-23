@@ -47,20 +47,34 @@ const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
 const IGN = path.join(SH, "ignored"), CACHE = path.join(SH, "cache"), JOBS = path.join(SH, "jobs"), BIN = path.join(SH, "bin");
 const SELF = fileURLToPath(import.meta.url);
-const SRC = path.resolve(path.dirname(SELF), "..");              // the plugin folder this file came with
 const PROVIDERS = ["claude", "codex", "cursor", "gemini", "ollama"];
 for (const d of [SH, CACHE, JOBS]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 
 // ---------------------------------------------------------------- helpers
 const die = (code, msg) => { process.stderr.write(`SubHub: ${msg}\n`); process.exit(code); };
-const readJSON = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
-const writeJSON = (f, o) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = `${f}.${process.pid}.t`; fs.writeFileSync(t, JSON.stringify(o, null, 2) + "\n"); fs.renameSync(t, f); };
+const readJSON = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); } catch { return null; } };   // some Windows editors save a byte order mark
+const writeJSON = (f, o, mode) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = `${f}.${process.pid}.t`; fs.writeFileSync(t, JSON.stringify(o, null, 2) + "\n"); if (mode !== undefined) fs.chmodSync(t, mode); fs.renameSync(t, f); };
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 const expand = (p) => p.replace(/^~(?=$|[\\/])/, HOME).replace(/\$\{?HOME\}?|\$env:USERPROFILE|%USERPROFILE%/gi, HOME);
 const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
 const pexist = (p) => fs.existsSync(p);
+/** Writes all of it to stdout before returning. console.log to a pipe finishes later, so process.exit right after it cuts anything over 64 KB. */
+function emit(text) {
+  const b = Buffer.from(text + "\n");
+  for (let at = 0; at < b.length;) {
+    try { at += fs.writeSync(1, b, at); } catch (e) {
+      if (e.code === "EPIPE" || e.code === "EOF") return;   // the reader has gone
+      if (e.code !== "EAGAIN") throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);   // the pipe is full: give the reader a moment
+    }
+  }
+}
+// The plugin folder this file came with. The installed engine (~/.subhub/bin) has none next to it, so `subhub install` keeps
+// a copy in ~/.subhub/plugin, laid out like the repo, for connecting agents later.
+const KEPT = path.join(SH, "plugin"), INSTALLED = real(path.dirname(SELF)) === real(BIN);
+const SRC = INSTALLED ? path.join(KEPT, "plugins", "subhub") : path.resolve(path.dirname(SELF), "..");
 
 /** Finds a CLI on PATH and in the usual install folders (PATHEXT on Windows). */
 function which(name) {
@@ -649,7 +663,9 @@ function statusTap(on) {
   const state = readJSON(STATUS_TAP) || {}, done = [];
   for (const dir of tapDirs()) {
     if (!pexist(dir)) continue;
-    const f = path.join(dir, "settings.json"), o = readJSON(f) || {}, cur = o.statusLine;
+    const f = path.join(dir, "settings.json"), o = readSettings(f);
+    if (!o) { if (on || isTap(readText(f)?.replaceAll('\\"', '"'))) process.stderr.write(`  SubHub: ${f} isn't valid JSON, so its status line was left as it is. Fix the file, then run this again.\n`); continue; }
+    const cur = o.statusLine;
     if (on) {
       if (cur && isTap(cur.command)) { done.push(dir); continue; }
       state[dir] = cur && typeof cur === "object" ? cur : null;
@@ -659,7 +675,7 @@ function statusTap(on) {
       if (state[dir]) o.statusLine = state[dir]; else delete o.statusLine;
       delete state[dir];
     }
-    writeJSON(f, o); done.push(dir);
+    writeSettings(f, o); done.push(dir);
   }
   writeJSON(STATUS_TAP, state);
   return done;
@@ -1081,13 +1097,13 @@ async function cmdAsk(argv) {
     const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
       const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`);
-      Object.assign(env, envFor("claude", s.dir, env)); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
+      env = envFor("claude", s.dir, env); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";   // documented: no background commands or agents for a headless sub
     } else if (s.provider === "codex") {
       if (!sameAccount(s, codexWho(s.dir || defaultCodex))) die(10, `${name}'s Codex sign-in changed. Sign in again with: subhub signin ${name}`);
       env = envFor("codex", s.dir, env);
     }
-    else if (s.provider === "gemini" && s.dir) { Object.assign(env, envFor("gemini", s.dir, env)); job.dir = s.dir; }   // its own folder and file-based sign-in
+    else if (s.provider === "gemini") { env = envFor("gemini", s.dir, env); if (s.dir) job.dir = s.dir; }   // a folder account: its own folder and file-based sign-in
     const c = caps(s.provider, bin);
     if (parent && !c.resume) die(11, `job ${parent.id} can't be continued: ${BINARY[s.provider]} on this computer has no resume option.`);
     Object.assign(job, { bin, stream: c.stream && !env.SUBHUB_PLAIN, settings: !!c.settings });
@@ -1107,8 +1123,8 @@ async function cmdAsk(argv) {
   const j = await execJob(job.id);
   if (j.code !== 0) process.stderr.write(failNote(j));
   const answer = jtext(j.id, "answer.txt"), changes = jtext(j.id, "changes.txt");
-  if (answer) console.log(answer);
-  if (changes) console.log("\n" + changes);
+  if (answer) emit(answer);
+  if (changes) emit("\n" + changes);
   process.exit(j.code);
 }
 
@@ -1383,7 +1399,7 @@ async function cmdJob(args) {
   const result = () => {
     if (j.code !== 0) process.stderr.write(failNote(j));
     const a = jtext(id, "answer.txt"), c = jtext(id, "changes.txt");
-    if (a) console.log(a); if (c) console.log("\n" + c);
+    if (a) emit(a); if (c) emit("\n" + c);
     process.exit(j.code ?? 1);
   };
   if (verb === "show") console.log(args.includes("--json") ? JSON.stringify({ ...j, sinceActivity: Date.now() - (j.active || j.started), continuable: !whyNot(j) }) : describe(j));
@@ -1449,10 +1465,31 @@ function pathsIn(text, re) {
 }
 const tool = (name, description, props, required) => ({ type: "function", function: { name, description, parameters: { type: "object", properties: props, required } } });
 const S = { type: "string" }, N = { type: "integer" };
-const shellRun = (command, timeout = 300) => { const r = spawnSync(command, { shell: true, encoding: "utf8", timeout: timeout * 1000, windowsHide: true, maxBuffer: 64 << 20 }); return `exit ${r.status}\n${(r.stdout || "").slice(-20000)}${(r.stderr || "").slice(-5000)}`; };
+// What a tool returns goes into the model's context, so it's limited. Every cut says so: a model that takes part of a file for all of it writes back only that part.
+const PAGE = 28000, RESULT_MAX = 30000;
+const tail = (s, n) => (s = s || "").length > n ? `[SubHub: only the last ${n} of ${s.length} characters]\n${s.slice(-n)}` : s;
+const shellRun = (command, timeout = 300) => { const r = spawnSync(command, { shell: true, encoding: "utf8", timeout: timeout * 1000, windowsHide: true, maxBuffer: 64 << 20 }); return `exit ${r.status}\n${tail(r.stdout, 20000)}${tail(r.stderr, 5000)}`; };
+function readPage({ path: p, offset = 0 }) {
+  const t = fs.readFileSync(expand(p), "utf8"), from = Math.min(Math.max(0, Math.floor(+offset) || 0), t.length), end = Math.min(t.length, from + PAGE);
+  if (!from && end === t.length) return t;
+  return `[SubHub: characters ${from} to ${end} of ${t.length}. ${end < t.length ? `The file goes on: call read_file with offset ${end} for more. ` : ""}Change this file with edit_file.]\n${t.slice(from, end)}`;
+}
+function writeWhole({ path: p, content }) {
+  const f = path.resolve(expand(p)), old = isFile(f) ? readText(f) : null;
+  if (old && old.length > PAGE) throw new Error(`${p} has ${old.length} characters, more than read_file shows at once, so write_file could lose part of it. Nothing was written. Use edit_file; to replace the whole file on purpose, delete it first`);
+  fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, String(content)); return `wrote ${String(content).length} characters to ${p}`;
+}
+function editFile({ path: p, old_text, new_text = "", all = false }) {
+  const f = expand(p), raw = fs.readFileSync(f), t = raw.toString(), parts = old_text ? t.split(old_text) : [t], n = parts.length - 1;
+  if (!Buffer.from(t).equals(raw)) throw new Error(`${p} isn't UTF-8 text, so edit_file would damage it. Nothing was changed`);
+  if (!n) throw new Error(`old_text isn't in ${p}. Copy it exactly from read_file, with its spaces and line breaks. Nothing was changed`);
+  if (n > 1 && String(all) !== "true") throw new Error(`old_text is in ${p} ${n} times. Add more of the text around it, or set all to true. Nothing was changed`);
+  fs.writeFileSync(f, parts.join(new_text)); return `changed ${n} place${n === 1 ? "" : "s"} in ${p}`;
+}
 const TOOLS = {
-  read_file: [({ path: p, max_bytes = 200000 }) => fs.readFileSync(expand(p)).subarray(0, max_bytes).toString(), tool("read_file", "Read a text file.", { path: S, max_bytes: N }, ["path"])],
-  write_file: [({ path: p, content }) => { fs.mkdirSync(path.dirname(path.resolve(expand(p))), { recursive: true }); fs.writeFileSync(expand(p), content); return `wrote ${content.length} characters to ${p}`; }, tool("write_file", "Create or overwrite a file with the given content.", { path: S, content: S }, ["path", "content"])],
+  read_file: [readPage, tool("read_file", `Read a text file, up to ${PAGE} characters at a time; offset is the character to start from.`, { path: S, offset: N }, ["path"])],
+  edit_file: [editFile, tool("edit_file", "Change part of an existing file: replaces old_text, copied exactly from the file, with new_text. old_text must be in the file once, unless all is true. Use this for existing files.", { path: S, old_text: S, new_text: S, all: { type: "boolean" } }, ["path", "old_text", "new_text"])],
+  write_file: [writeWhole, tool("write_file", "Create a file, or replace a short one completely. content is the whole file.", { path: S, content: S }, ["path", "content"])],
   list_dir: [({ path: p = "." }) => fs.readdirSync(expand(p)).sort().slice(0, 500).map((e) => e + (isDir(path.join(expand(p), e)) ? "/" : "")).join("\n"), tool("list_dir", "List a folder.", { path: S }, [])],
   run_command: [({ command, timeout }) => shellRun(command, timeout), tool("run_command", `Run a shell command (${WIN ? "cmd.exe" : "sh"}) in the working folder; returns exit code and output.`, { command: S, timeout: N }, ["command"])],
 };
@@ -1463,7 +1500,7 @@ const WEB = {
 const self = (args, input) => spawnSync(process.execPath, [SELF, ...args], { encoding: "utf8", input, windowsHide: true, maxBuffer: 64 << 20 });
 const SUBS = {
   subhub_list: [() => self(["list"]).stdout, tool("subhub_list", "List the user's other AI subscriptions (subs): what each is for, limits, models.", {}, [])],
-  subhub_ask: [({ sub, brief, model = "default" }) => { const r = self(["ask", sub, model], brief); return `exit ${r.status}\n${(r.stdout || "").slice(-20000)}${(r.stderr || "").slice(-3000)}`; },
+  subhub_ask: [({ sub, brief, model = "default" }) => { const r = self(["ask", sub, model], brief); return `exit ${r.status}\n${tail(r.stdout, 20000)}${tail(r.stderr, 3000)}`; },
     tool("subhub_ask", "Hand a self-contained task to one sub; returns its answer.", { sub: S, brief: S, model: { type: "string", description: "a model id from subhub_list, or default" } }, ["sub", "brief"])],
 };
 async function transcribe(file, model) {
@@ -1485,7 +1522,7 @@ async function ollamaAgent(model, task, driver, history = null, hooks = {}) {   
   if (caps.includes("vision")) { const imgs = pathsIn(task, IMG); if (imgs.length) msg.images = imgs.map((p) => fs.readFileSync(p).toString("base64")); }
   if (caps.includes("audio")) for (const w of pathsIn(task, /\.wav$/i)) msg.content += `\n\nTranscript of ${w}:\n${await transcribe(w, model)}`;
   if (!history) history = [{ role: "system", content: `You are working as an agent on the user's computer (${process.platform}), in ${process.cwd()}. `
-    + (Object.keys(tools).length ? "Use your tools to read, change and check things instead of guessing. " : "You have no tools: answer from the text you are given. ")
+    + (Object.keys(tools).length ? "Use your tools to read, change and check things instead of guessing. Change existing files with edit_file. " : "You have no tools: answer from the text you are given. ")
     + (tools.subhub_ask ? "You can hand self-contained tasks to the user's other AI subscriptions with subhub_list and subhub_ask; pick the sub that fits, never put secrets in a brief, and check what they return. " : "")
     + "Finish the task, then give a short final answer." }];
   history.push(msg);
@@ -1507,7 +1544,8 @@ async function ollamaAgent(model, task, driver, history = null, hooks = {}) {   
       let result; try { result = tools[name] ? await tools[name][0](a) : `no tool named ${name}`; } catch (e) { result = `error: ${e.message}`; }
       if (/^(error|no tool)/.test(String(result))) hooks.log?.(`${name}: ${clip(result)}`);
       if (process.env.SUBHUB_OLLAMA_VERBOSE) process.stderr.write(`· ${name} ${JSON.stringify(a).slice(0, 120)}\n`);
-      history.push({ role: "tool", tool_name: name, content: String(result).slice(0, 30000) });
+      result = String(result); if (result.length > RESULT_MAX) result = `[SubHub: only the first ${PAGE} of ${result.length} characters]\n${result.slice(0, PAGE)}`;
+      history.push({ role: "tool", tool_name: name, content: result });
     }
     hooks.save?.(history);
   }
@@ -1540,16 +1578,31 @@ function agentOn(a) {
   if (a === "gemini") return pexist(path.join(HOME, ".gemini", "config", "plugins", "subhub")) || pexist(path.join(SKILL_DIR.gemini(), "SKILL.md"));
   return pexist(path.join(SKILL_DIR.cursor(), "SKILL.md"));
 }
-/** Adds or removes one entry in permissions.allow of a JSON settings file (backed up once). */
+/** An agent's own settings file: its contents, {} when there is none yet (or it's empty), null when it can't be read as a JSON object. Never write over null. */
+function readSettings(file) {
+  if (!pexist(file) || readText(file)?.trim() === "") return {};
+  const o = readJSON(file); return o && typeof o === "object" && !Array.isArray(o) ? o : null;
+}
+/** Saves an agent's own settings file: a copy of the original first (once), through a symlink, with the file's own mode. */
+function writeSettings(file, o) {
+  if (!pexist(file)) return writeJSON(file, o);
+  if (!pexist(file + ".subhub-backup")) fs.copyFileSync(file, file + ".subhub-backup");
+  writeJSON(real(file), o, fs.statSync(file).mode & 0o777);
+}
+/** Adds or removes one entry in permissions.allow of a JSON settings file. */
 function allow(add, file, rule) {
-  let o = {};
-  if (pexist(file)) { o = readJSON(file); if (!o) { process.stderr.write(`  SubHub: ${file} isn't valid JSON; add ${rule} to permissions.allow yourself.\n`); return; } if (!pexist(file + ".subhub-backup")) fs.copyFileSync(file, file + ".subhub-backup"); }
-  else if (!add) return;
+  if (!add && !pexist(file)) return;
+  const o = readSettings(file);
+  if (!o) {
+    if (add) process.stderr.write(`  SubHub: ${file} isn't valid JSON; add ${rule} to permissions.allow yourself.\n`);
+    else if (readText(file)?.includes(JSON.stringify(rule))) process.stderr.write(`  SubHub: ${file} isn't valid JSON; take ${rule} out of permissions.allow yourself.\n`);
+    return;
+  }
   o.permissions ||= {}; o.permissions.allow ||= [];
   const has = o.permissions.allow.includes(rule);
   if (add === has) return;
   o.permissions.allow = add ? [...o.permissions.allow, rule] : o.permissions.allow.filter((r) => r !== rule);
-  writeJSON(file, o);
+  writeSettings(file, o);
 }
 // The always-on rule: a marked block in each agent's global instructions file, so the agent uses subs by default.
 // Claude Code ~/.claude/CLAUDE.md · Codex <CODEX_HOME>/AGENTS.md (AGENTS.override.md if that's the one Codex reads)
@@ -1608,21 +1661,55 @@ function removeRules(file) {
   if (!next && rec.created) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, next);
   delete st[file]; writeJSON(RULE_STATE, st);
 }
-const copyDir = (from, to) => { fs.rmSync(to, { recursive: true, force: true }); fs.cpSync(from, to, { recursive: true }); };
+/** Replaces a folder with a copy of another. The old one goes only once the new one is complete. */
+function copyDir(from, to) {
+  const t = `${to}.${process.pid}.t`, rm = (d) => fs.rmSync(d, { recursive: true, force: true });
+  try { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.cpSync(from, t, { recursive: true }); rm(to); fs.renameSync(t, to); } finally { rm(t); }
+}
+const isMarket = (d) => pexist(path.join(d, ".claude-plugin", "marketplace.json"));
+/** Stops before anything is changed when the plugin files connect copies from are missing. */
+const needPlugin = () => pexist(path.join(SRC, "skills", "subhub", "SKILL.md")) || die(1, `SubHub's plugin files are missing from ${SRC}, so nothing was changed. Install SubHub again: https://github.com/PrimeNexes/SubHub#install`);
+/** Keeps the plugin in ~/.subhub/plugin (a small marketplace of its own), and the address it was installed from, if any. */
+function keepPlugin() {
+  if (INSTALLED) return;
+  const p = readJSON(path.join(SRC, ".claude-plugin", "plugin.json")) || {}, f = path.join(KEPT, "source.json"), m = process.env.SUBHUB_MARKET || "";
+  const source = m && !pexist(m) ? m : isMarket(path.resolve(SRC, "..", "..")) ? "" : readJSON(f)?.source || "";
+  copyDir(SRC, path.join(KEPT, "plugins", "subhub"));
+  const market = { name: "subhub", owner: p.author || { name: "SubHub" }, plugins: [{ name: "subhub", source: "./plugins/subhub", description: p.description || "", version: VERSION }] };
+  for (const d of [".claude-plugin", path.join(".agents", "plugins")]) writeJSON(path.join(KEPT, d, "marketplace.json"), market);
+  writeJSON(f, { source });
+}
+/** Where an agent's plugin manager gets SubHub from; "" when this copy is the one that agent's plugin manager installed: leave that alone. */
+function marketFor(a) {
+  if (process.env.SUBHUB_MARKET || process.env.SUBHUB_REPO) return process.env.SUBHUB_MARKET || process.env.SUBHUB_REPO;
+  const root = path.resolve(SRC, "..", ".."), plugins = a === "claude" ? path.join(HOME, ".claude", "plugins") : path.join(codexHome(), "plugins");
+  if (real(SRC).startsWith(real(plugins) + path.sep)) return "";
+  if (!INSTALLED && isMarket(root)) return root;
+  if (!isMarket(KEPT)) keepPlugin();
+  return readJSON(path.join(KEPT, "source.json"))?.source || KEPT;
+}
 const quiet = (bin, args) => run(bin, args, { timeout: 180000 }).code === 0;
 function connect(a, rules = !process.env.SUBHUB_NO_RULES) {
   const b = binFor(a); if (!b) { console.log(`  ${AGENT_NAME[a]}: not installed, skipped`); return; }
-  const market = process.env.SUBHUB_MARKET || process.env.SUBHUB_REPO || path.resolve(SRC, "..", "..");
+  needPlugin();
   if (a === "claude") {
-    quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
-    quiet(b, ["plugin", "install", "subhub@subhub"]); quiet(b, ["plugin", "update", "subhub@subhub"]);
-    if (!agentOn("claude")) copyDir(SRC, path.join(HOME, ".claude", "skills", "subhub"));
+    const market = marketFor(a), skill = path.join(HOME, ".claude", "skills", "subhub");
+    // 0.10.0-alpha and older could copy all of ~/.subhub here, saved sign-ins included
+    if (["registry.json", "accounts", "jobs"].some((f) => pexist(path.join(skill, f)))) fs.rmSync(skill, { recursive: true, force: true });
+    if (market) {
+      quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
+      quiet(b, ["plugin", "install", "subhub@subhub"]); quiet(b, ["plugin", "update", "subhub@subhub"]);
+    }
+    if (!claudePlugin()) copyDir(SRC, skill);
     const f = path.join(HOME, ".claude", "settings.json");
     for (const r of RULES()) allow(true, f, `Bash(${r} *)`); allow(true, f, "Skill(subhub:subhub)");
     if (!tapOff() && !process.argv.includes("--no-statusline")) statusTap(true);
   } else if (a === "codex") {
-    quiet(b, ["plugin", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
-    if (!quiet(b, ["plugin", "add", "subhub@subhub"])) copyDir(path.join(SRC, "skills", "subhub"), SKILL_DIR.codex());
+    const market = marketFor(a);
+    if (market) {
+      quiet(b, ["plugin", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
+      if (!quiet(b, ["plugin", "add", "subhub@subhub"])) copyDir(path.join(SRC, "skills", "subhub"), SKILL_DIR.codex());
+    }
     const rules = path.join(codexHome(), "rules", "subhub.rules"); fs.mkdirSync(path.dirname(rules), { recursive: true });
     fs.writeFileSync(rules, "# Written by SubHub: lets Codex run subhub without asking.\n" + RULES().map((r) => `prefix_rule(pattern = [${JSON.stringify(r)}], decision = "allow")`).join("\n") + "\n");
   } else if (a === "gemini") {
@@ -1675,8 +1762,9 @@ function migrate() {
   if (!WIN) { fs.writeFileSync(old, `#!/bin/sh\n# Old name for subhub, kept so older sessions keep working.\ncase $1 in --list) exec "${launcher()}" list ;; --models) exec "${launcher()}" models "$2" ;; esac\nexec "${launcher()}" ask "$@"\n`); fs.chmodSync(old, 0o755); }
 }
 async function cmdInstall(rules, check = true) {
+  needPlugin(); keepPlugin();
   fs.mkdirSync(BIN, { recursive: true });
-  fs.copyFileSync(SELF, path.join(BIN, "subhub.mjs"));
+  if (!INSTALLED) fs.copyFileSync(SELF, path.join(BIN, "subhub.mjs"));
   if (WIN) {
     fs.writeFileSync(path.join(BIN, "subhub.cmd"), `@echo off\r\nnode "%~dp0subhub.mjs" %*\r\n`);
     const userPath = run("powershell", ["-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path','User')"]).out.trim();
