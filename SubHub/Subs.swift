@@ -52,6 +52,7 @@ struct SubRow: Decodable, Identifiable {
         case "signedout": return "Signed out"
         case "stopped": return "Ollama isn't running"
         case "missing": return "Its folder is gone"
+        case "changed:" + email where provider == "codex": return "ChatGPT workspace changed for \(email)"
         default: return state.hasPrefix("changed:") ? "Signed in as \(state.dropFirst(8)), not \(email)" : state
         }
     }
@@ -64,7 +65,14 @@ struct FoundRow: Decodable, Identifiable {
 }
 struct Engine: Decodable { var drift: [String]? }
 struct StatusTap: Decodable { var on: [String]; var off: [String] }
-struct Status: Decodable { var version: String; var subs: [SubRow]; var agents: [AgentRow]; var found: [FoundRow]; var engine: Engine?; var statusline: StatusTap? }
+struct Status: Decodable {
+    var version: String; var subs: [SubRow]; var agents: [AgentRow]; var found: [FoundRow]; var engine: Engine?; var statusline: StatusTap?
+    // Earlier engines treated a plan change on the same email as a different Codex sign-in.
+    var needsCodexUpdate: Bool { newer("0.10.0", than: version) }
+    func needsCodexRecheck(_ sub: SubRow) -> Bool {
+        sub.provider == "codex" && sub.state == "changed:" + sub.email && needsCodexUpdate
+    }
+}
 
 /// The version of the plugin copy inside the app.
 let bundledVersion: String = {

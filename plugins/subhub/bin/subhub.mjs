@@ -25,7 +25,8 @@
 //   subhub install [--no-rules] [--no-check]   put subhub on PATH, connect every installed agent, check the subs
 //   subhub connect|disconnect <agent|all> [--no-rules]   claude, codex, gemini (Antigravity), cursor
 //                                      (connect adds an always-on rule to the agent's global rules file; SUBHUB_NO_RULES=1 skips it)
-//   subhub signin <sub> | signin claude --new [--email you@x.com] [--sso] | signin gemini --new   sign an account in (interactive)
+//   subhub signin <sub>                sign an existing account in again (interactive)
+//   subhub signin claude --new [--email you@x.com] [--sso] | signin codex --new | signin gemini --new
 //   subhub remove <sub> · subhub on|off <sub> · subhub config · subhub refresh · subhub version
 //   subhub ollama [--model M] [task]   a local Ollama model as an agent that can use your other subs
 //
@@ -40,7 +41,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.9.0-alpha";
+const VERSION = "0.10.0-alpha";
 const WIN = process.platform === "win32", MAC = process.platform === "darwin";
 const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
@@ -99,10 +100,13 @@ function envFor(provider, dir, base = process.env) {
   const env = { ...base };
   const key = provider === "claude" ? "CLAUDE_CONFIG_DIR" : provider === "codex" ? "CODEX_HOME" : null;
   if (key) { if (dir) env[key] = dir; else delete env[key]; }
+  if (provider === "codex") { delete env.CODEX_API_KEY; delete env.OPENAI_API_KEY; delete env.CODEX_ACCESS_TOKEN; }
   // A second Antigravity account: agy keeps one sign-in in the system keyring, shared by every folder. With an SSH
   // session in its environment it uses file-based token storage instead ("Using file-based token storage because SSH
   // session detected"), and --gemini_dir puts that file in the account's own folder. The default account keeps the keyring.
-  if (provider === "gemini") { if (dir) env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0"; }
+  // agy 1.5.16+ tries the keyring first unless AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set, so set both (the SSH one for
+  // older versions). Without it a folder account silently runs as the keyring's account.
+  if (provider === "gemini") { if (dir) { env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0"; env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; } else delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE; }
   if (!WIN) { env.USER ||= os.userInfo().username; env.LOGNAME ||= env.USER; }   // Claude reads its Keychain item by user name
   return env;
 }
@@ -132,14 +136,26 @@ function claudeWho(bin, dir) {
   return { email: j.email.toLowerCase(), org: j.orgId || "", label: ["team", "enterprise"].includes(t) ? `Claude ${cap(t)} · ${j.orgName || ""}` : `Claude ${cap(t)}`.trim() };
 }
 function codexWho(home) {
-  const tok = readJSON(path.join(home, "auth.json"))?.tokens?.id_token;
+  const tokens = readJSON(path.join(home, "auth.json"))?.tokens, tok = tokens?.id_token;
   if (!tok) return null;
   try {
     const c = JSON.parse(Buffer.from(tok.split(".")[1], "base64url").toString());
-    const plan = c["https://api.openai.com/auth"]?.chatgpt_plan_type || "";
-    return c.email ? { email: c.email.toLowerCase(), org: plan || "personal", label: `ChatGPT ${cap(plan)}`.trim() } : null;
+    const auth = c["https://api.openai.com/auth"], plan = auth?.chatgpt_plan_type || "";
+    const id = tokens.account_id || auth?.chatgpt_account_id;
+    return c.email ? { email: c.email.toLowerCase(), org: id ? `account:${id}` : plan || "personal", plan, label: `ChatGPT ${cap(plan)}`.trim() } : null;
   } catch { return null; }
 }
+function sameAccount(sub, who) {
+  if (!who || sub.email !== who.email) return false;
+  if (sub.org === who.org) return true;
+  // Older Codex entries used the plan as the pin. Allow personal plan upgrades, but never replace a known workspace ID.
+  if (sub.provider !== "codex" || sub.org?.startsWith("account:")) return false;
+  const personal = (plan) => ["free", "go", "plus", "pro"].includes(plan);
+  return sub.org === (who.plan || "personal") || (personal(sub.org) && personal(who.plan));
+}
+// An unavailable legacy sign-in can't identify a new workspace just by its plan.
+const duplicateAccount = (s, w) => sameAccount(s, w) &&
+  !(s.provider === "codex" && s.state !== "ok" && w.org.startsWith("account:") && s.org !== w.org);
 function cursorWho(bin) {
   const out = run(bin, ["status"]).out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const e = out.match(/Logged in as\s+(\S+)/)?.[1]; if (!e) return null;
@@ -157,7 +173,6 @@ function listCursorModels(bin) {
 /** agy's own flag for an account folder (`agy models` doesn't take it: models come from ACP there). */
 const agyDir = (dir) => (dir ? ["--gemini_dir", dir] : []);
 const geminiModelsFile = (dir) => path.join(CACHE, dir ? `gemini-models-${path.basename(dir)}.txt` : "gemini-models.txt");
-const geminiDirs = () => { const acc = path.join(SH, "accounts"); return isDir(acc) ? fs.readdirSync(acc).filter((f) => /^gemini-\d+$/.test(f) && isDir(path.join(acc, f))).map((f) => real(path.join(acc, f))) : []; };
 /** A folder account's models, from `agy acp` (session/new returns them; no prompt is sent). "id\tname" lines like `agy models`. */
 function agyAcpModels(bin, dir) {
   const js = `const {spawn}=require("child_process");const c=spawn(process.argv[1],process.argv.slice(2),{stdio:["pipe","pipe","ignore"],cwd:process.argv[process.argv.length-3]});let b="",i=0;const P={};
@@ -220,7 +235,15 @@ function claudeDirs() {
   const def = real(path.join(HOME, ".claude"));
   return [...new Set(out.map(real))].filter((d) => d !== def);
 }
-const codexDirs = () => ["", ...new Set(profileDirs("CODEX_HOME").map(real).filter((d) => d !== real(path.join(HOME, ".codex"))))];
+const ACCOUNTS = path.join(SH, "accounts");
+const accountDirs = (pattern) => ls(ACCOUNTS).filter((f) => pattern.test(f)).map((f) => path.join(ACCOUNTS, f)).filter(isDir).map(real);
+const geminiDirs = () => accountDirs(/^gemini-\d+$/);
+const defaultCodex = path.join(HOME, ".codex");
+function codexDirs() {
+  const dirs = new Set([...profileDirs("CODEX_HOME").map(real), ...accountDirs(/^codex-\d+$/)]);
+  dirs.delete(real(defaultCodex));
+  return ["", ...dirs];
+}
 
 // ---------------------------------------------------------------- registry: each sub, its pin (email|org) and state
 // state: ok | signedout | changed:<email> | stopped (Ollama not running)
@@ -238,29 +261,35 @@ function loadReg() {
 }
 const saveReg = (r) => writeJSON(REG, r);
 const ignored = () => { try { return fs.readFileSync(IGN, "utf8").split("\n").filter(Boolean); } catch { return []; } };
-function nextName(reg, p) { const n = Math.max(0, ...reg.subs.filter((s) => s.provider === p).map((s) => +s.name.split("-").pop() || 0)); return `${p}-${n + 1}`; }
+const nextNumber = (reg, p) => 1 + Math.max(0, ...reg.subs.filter((s) => s.provider === p).map((s) => +s.name.split("-").pop() || 0));
+const nextName = (reg, p) => `${p}-${nextNumber(reg, p)}`;
+const changedSignIn = (s) => s.provider === "codex" && s.state.slice(8) === s.email
+  ? `ChatGPT workspace changed for ${s.email}` : `signed in as ${s.state.slice(8)} instead of ${s.email}`;
 const sortSubs = (reg) => reg.subs.sort((a, b) => PROVIDERS.indexOf(a.provider) - PROVIDERS.indexOf(b.provider) || (+a.name.split("-").pop()) - (+b.name.split("-").pop()));
 
 async function refresh() {
   const reg = loadReg(), ign = ignored();
+  const accts = real(ACCOUNTS);
+  // Forget managed folders that disappeared before checking for duplicate accounts.
+  reg.subs = reg.subs.filter((s) => !(["gemini", "codex"].includes(s.provider) && s.dir && path.dirname(s.dir) === accts && !pexist(s.dir)));
   const track = (p, dir, w) => {
     if (ign.includes(`${p}:${dir}`)) return;
     const old = reg.subs.find((s) => s.provider === p && s.dir === dir);
     if (old) {
       if (!w) old.state = "signedout";
-      else if (`${w.email}|${w.org}` !== `${old.email}|${old.org}`) old.state = `changed:${w.email}`;
-      else { if (old.state !== "ok" && old.health?.state === "noauth") delete old.health; Object.assign(old, { label: w.label, state: "ok" }); }   // signed in again: try it again
-    } else if (w && !reg.subs.some((s) => s.provider === p && `${s.email}|${s.org}` === `${w.email}|${w.org}`)) {
-      reg.subs.push({ name: nextName(reg, p), provider: p, dir, email: w.email, org: w.org, label: w.label, state: "ok" });
+      else if (!sameAccount(old, w)) old.state = `changed:${w.email}`;
+      else { if (old.state !== "ok" && old.health?.state === "noauth") delete old.health; Object.assign(old, { org: w.org, label: w.label, state: "ok" }); }   // signed in again: try it again
+    } else if (w && !reg.subs.some((s) => s.provider === p && duplicateAccount(s, w))) {
+      const folder = path.basename(dir);
+      const useFolder = p === "codex" && path.dirname(dir) === accts && /^codex-\d+$/.test(folder) && !reg.subs.some((s) => s.name === folder);
+      reg.subs.push({ name: useFolder ? folder : nextName(reg, p), provider: p, dir, email: w.email, org: w.org, label: w.label, state: "ok" });
     }
   };
   let b;
   if ((b = binFor("claude"))) { track("claude", "", claudeWho(b, "")); for (const d of claudeDirs()) track("claude", d, claudeWho(b, d)); }
-  if (binFor("codex")) for (const d of codexDirs()) track("codex", d, codexWho(d || path.join(HOME, ".codex")));
+  if (binFor("codex")) for (const d of codexDirs()) track("codex", d, codexWho(d || defaultCodex));
   if ((b = binFor("cursor"))) track("cursor", "", cursorWho(b));
   if ((b = binFor("gemini"))) { track("gemini", "", geminiWho(b)); for (const d of geminiDirs()) track("gemini", d, geminiWho(b, d)); }
-  const accts = real(path.join(SH, "accounts"));   // an Antigravity account folder SubHub made and that is now gone: drop it
-  reg.subs = reg.subs.filter((s) => !(s.provider === "gemini" && s.dir && real(s.dir).startsWith(accts) && !pexist(s.dir)));
   if (binFor("ollama") || process.env.OLLAMA_HOST || reg.subs.some((s) => s.provider === "ollama")) {
     const models = await ollamaModels();
     let o = reg.subs.find((s) => s.provider === "ollama");
@@ -548,7 +577,7 @@ function usageRank(a, b, now = Date.now()) {
 function hostAdvice(host, now = Date.now()) {
   if (!host) return { mode: "unknown", text: "" };
   const u = usageOf(host.name, now), who = `Your own account (${host.name}, ${host.email})`;
-  if (!u || u.left === null) return { mode: "unknown", text: `${who}: usage not known yet. It shows up after your Claude Code status line runs once with SubHub connected (Claude Pro/Max only).` };
+  if (!u || u.left === null) return { mode: "unknown", text: `${who}: usage not known yet. ` + (host.provider === "codex" ? "Run subhub usage to refresh it." : "It shows up after your Claude Code status line runs once with SubHub connected (Claude Pro/Max only).") };
   const five = u.five, week = u.wins.find((w) => w.id === "7d" && !w.group);
   if ((five && five.used >= 85) || (week && week.used >= 90)) {
     const w = five && five.used >= 85 ? five : week;
@@ -747,7 +776,7 @@ async function checkSubs(names = []) {
     const skip = (result, reason) => Object.assign(row, { result, reason });
     if (!names.includes(s.name) && !isOn(s.name)) return skip("off", "turned off by the user");
     if (s.state === "signedout") return skip("signedout", `signed out (subhub signin ${s.name})`);
-    if (s.state.startsWith("changed:")) return skip("changed", `signed in as ${s.state.slice(8)}, not ${s.email} (subhub signin ${s.name})`);
+    if (s.state.startsWith("changed:")) return skip("changed", `${changedSignIn(s)} (subhub signin ${s.name})`);
     if (s.state === "stopped") return skip("stopped", "Ollama isn't running (SubHub never starts it)");
     const me = isCaller(s); if (me) return skip("you", `this is you (${me}), not checked`);
     let h = await freeCheck(s), how = "free check";
@@ -890,8 +919,9 @@ async function cmdList(force) {
   for (const s of ranked(reg).sort((a, b) => pos(a) - pos(b) || usageRank(a, b, now))) {
     if (!isOn(s.name)) { off.push(s.name); continue; }
     if (s.state === "signedout") { waiting.push(`${s.name} (signed out)`); continue; }
-    if (s.state.startsWith("changed:")) { waiting.push(`${s.name} (signed in as ${s.state.slice(8)}, not ${s.email})`); continue; }
+    if (s.state.startsWith("changed:")) { waiting.push(`${s.name} (${changedSignIn(s)})`); continue; }
     if (s.state === "stopped") { waiting.push(`${s.name} (Ollama isn't running)`); continue; }
+    if (s.provider === "codex" && isCaller(s)) continue;
     const h = healthOf(s, now), age = h.checked ? now - h.checked : 0;
     if (!usable(h)) { waiting.push(`${s.name} (${healthLine(h)}${age > 3600000 ? `; seen ${ago(age)} ago` : ""})`); continue; }
     if (h.state === "working" && age > 3 * 86400000) stale.push(`${s.name} ${ago(age)} ago`);
@@ -963,13 +993,17 @@ async function cmdStatus(args) {
 }
 
 // ---------------------------------------------------------------- ask
-const CALLER_VARS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+const CALLER_VARS = ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
   "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
   "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH", "CLAUDE_CODE_SDK_HAS_SESSIONS_OAUTH_REFRESH", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
   "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_CREDS_FILE"];
-/** Whether a Claude sub is the account the calling Claude Code session runs as (from that session's environment): why, or "". */
+/** Whether a sub is the account the calling session runs as (from that session's environment): why, or "". */
 function isCaller(s, env = process.env, inClaude = !!env.CLAUDECODE) {
+  if (s.provider === "codex" && !inClaude && (env.CODEX_THREAD_ID || env.CODEX_SESSION_ID)) {
+    const home = env.CODEX_HOME || defaultCodex;
+    if (real(home) === real(s.dir || defaultCodex) || sameAccount(s, codexWho(home))) return "the Codex account you're running as";
+  }
   if (s.provider !== "claude") return "";
   const caller = env.CLAUDE_CODE_USER_EMAIL ? `${env.CLAUDE_CODE_USER_EMAIL.toLowerCase()}|${env.CLAUDE_CODE_ORGANIZATION_UUID || ""}` : "";
   if (caller && caller === `${s.email}|${s.org}`) return "the account you're running as";
@@ -1002,8 +1036,9 @@ async function cmdAsk(argv) {
     [name, model = "default", task = ""] = args; if (opt["--model"]) model = opt["--model"];
   }
   if (!task) task = opt["--brief-file"] ? fs.readFileSync(expand(opt["--brief-file"]), "utf8") : readStdin();
-  // Who is calling: a Claude Code session says so in its environment (isCaller). Any agent may call.
-  const env = { ...process.env }, isProbe = !!env.SUBHUB_PROBE;
+  // Claude Code and Codex sessions identify themselves through their environment (isCaller).
+  let env = { ...process.env };
+  const isProbe = !!env.SUBHUB_PROBE;
   for (const v of [...CALLER_VARS, "SUBHUB_PROBE"]) delete env[v];          // a sub uses its own sign-in, never the caller's
   const max = +env.SUBHUB_MAX_DEPTH || 1, depth = +env.SUBHUB_DEPTH || 0;
   if (depth >= max) die(3, `loop guard: depth ${max} reached`);
@@ -1013,7 +1048,7 @@ async function cmdAsk(argv) {
   if (!s) die(2, `unknown sub '${name}'. subhub list shows them.`);
   if (!isOn(name)) die(8, `${name} is turned off.`);
   if (s.state === "signedout") die(7, `${name} is signed out. Sign it in with: subhub signin ${name}`);
-  if (s.state.startsWith("changed:")) die(10, `${name} isn't signed in as ${s.email} any more (it's ${s.state.slice(8)}). Sign it in again: subhub signin ${name}`);
+  if (s.state.startsWith("changed:")) die(10, `${name} — ${changedSignIn(s)}. Sign in again with subhub signin ${name}.`);
   if (s.state === "stopped") die(7, "Ollama isn't running. Start it yourself; SubHub never starts it.");
   const h = healthOf(s);
   if (blocked(h) && !force) die(9, `${name} is ${healthLine(h)} (seen ${ago(Date.now() - h.checked)} ago). Don't retry it: pick another sub. To try it anyway: subhub ask --force …`);
@@ -1043,12 +1078,15 @@ async function cmdAsk(argv) {
     job.model = model;
   } else {
     const bin = binFor(s.provider) || die(127, `${name}'s CLI isn't installed.`);
+    const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
-      const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
       const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`);
       Object.assign(env, envFor("claude", s.dir, env)); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";   // documented: no background commands or agents for a headless sub
-    } else if (s.provider === "codex") { Object.assign(env, envFor("codex", s.dir, env)); if (!s.dir) delete env.CODEX_HOME; }
+    } else if (s.provider === "codex") {
+      if (!sameAccount(s, codexWho(s.dir || defaultCodex))) die(10, `${name}'s Codex sign-in changed. Sign in again with: subhub signin ${name}`);
+      env = envFor("codex", s.dir, env);
+    }
     else if (s.provider === "gemini" && s.dir) { Object.assign(env, envFor("gemini", s.dir, env)); job.dir = s.dir; }   // its own folder and file-based sign-in
     const c = caps(s.provider, bin);
     if (parent && !c.resume) die(11, `job ${parent.id} can't be continued: ${BINARY[s.provider]} on this computer has no resume option.`);
@@ -1673,6 +1711,35 @@ async function cmdSignin(args) {
     console.log(`Signing a new Claude account in to ${d}. Pick the organization (personal or team) in the browser.`);
     inherit(binFor("claude") || die(127, "Claude Code isn't installed."), ["auth", "login", ...(email ? ["--email", email] : []), ...(args.includes("--sso") ? ["--sso"] : [])], envFor("claude", d));
     await refresh(); return;
+  }
+  if (args[0] === "codex" && args[1] === "--new") {
+    const bin = binFor("codex") || die(127, "Codex CLI isn't installed.");
+    const reg = await fresh(false), ign = ignored();
+    fs.mkdirSync(ACCOUNTS, { recursive: true, mode: 0o700 });
+    // Removed subs keep their credentials. Only ever sign in to a folder we created exclusively for this attempt.
+    const root = real(ACCOUNTS);
+    let i = nextNumber(reg, "codex"), dir;
+    do { dir = path.join(root, `codex-${i++}`); } while (pexist(dir) || ign.includes(`codex:${dir}`));
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, "config.toml"), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+    console.log(`Choose a new ChatGPT account in the browser. Codex will save its sign-in in ${dir}.`);
+    const result = inherit(bin, ["login"], envFor("codex", dir));
+    const who = codexWho(dir);
+    if (result.status !== 0 || !who) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      die(1, result.status !== 0 ? "Codex sign-in did not finish." : "Codex did not save a ChatGPT sign-in in auth.json. Check your credential storage settings.");
+    }
+    const updated = await refresh(), mine = updated.subs.find((s) => s.provider === "codex" && s.dir === dir);
+    if (!mine) {
+      const dup = updated.subs.find((s) => s.provider === "codex" && duplicateAccount(s, who));
+      if (dup) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        die(1, `That ChatGPT account is already ${dup.name}. Run this again and choose another account.`);
+      }
+      die(1, `Couldn't register the Codex sign-in in ${dir}. Run subhub status --refresh.`);
+    }
+    console.log(`${mine.name}: ${mine.email} · ${mine.label}`);
+    return;
   }
   if (args[0] === "gemini" && args[1] === "--new") {
     const reg = loadReg(), n = nextName(reg, "gemini"), d = path.join(SH, "accounts", n);

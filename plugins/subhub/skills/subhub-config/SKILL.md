@@ -42,6 +42,7 @@ Changes apply on the next `subhub ask` call.
 ## Accounts and agents (tell the user to run these in a terminal: sign-ins are interactive)
 - Sign a sub in again: `subhub signin <sub>`
 - Add another Claude account or organization (for example the team side of an email): `subhub signin claude --new --email you@company.com`, then pick the organization in the browser.
+- To add a Codex account, run `subhub signin codex --new` or choose **+ → Codex Account…** in the macOS app. Pick another ChatGPT account or workspace in the browser. Each gets its own `CODEX_HOME` under `~/.subhub/accounts/codex-N`. SubHub skips duplicates.
 - Add another Antigravity (Google) account: `subhub signin gemini --new`. It gets its own folder (`~/.subhub/accounts/gemini-N`) and keeps its sign-in in a file there, so the first account's sign-in (the system keyring) is untouched; SubHub checks that afterwards.
 - Stop using a sub: `subhub remove <sub>`
 - Connect or disconnect an agent: `subhub connect <claude|codex|gemini|cursor|all>`, `subhub disconnect …`

@@ -47,10 +47,14 @@ struct MainView: View {
                 }
                 Section("Subs · \(s.subs.filter { $0.usable && $0.on }.count) ready") {
                     ForEach(s.subs) { sub in
-                        Row(icon: sub.provider, title: sub.name, subtitle: sub.problem ?? sub.healthNote ?? "\(sub.email) · \(sub.label)", warn: (sub.problem != nil || sub.healthNote != nil) && sub.on,
+                        let recheck = s.needsCodexRecheck(sub) && hub.canUpdate
+                        let problem = recheck ? "Update SubHub to recheck this ChatGPT account." : sub.problem
+                        Row(icon: sub.provider, title: sub.name, subtitle: problem ?? sub.healthNote ?? "\(sub.email) · \(sub.label)", warn: (problem != nil || sub.healthNote != nil) && sub.on,
                             detail: sub.ready && sub.on ? (sub.usageLine.map { "Used: " + $0 } ?? (["cursor", "ollama"].contains(sub.provider) ? "Usage: not reported by \(sub.provider == "cursor" ? "Cursor" : "Ollama")" : "Usage: not known yet")) : nil,
                             meter: sub.ready && sub.on ? sub.usage?.left.map { 1 - $0 / 100 } : nil) {
-                            if sub.on, sub.problem != nil, sub.state != "stopped" {
+                            if sub.on && recheck {
+                                Button("Update SubHub") { Task { await hub.install() } }.disabled(hub.busy)
+                            } else if sub.on, sub.problem != nil, sub.state != "stopped" {
                                 Button("Sign In") { hub.terminal(["signin", sub.name]) }.buttonStyle(.borderedProminent)
                             }
                             Toggle("", isOn: Binding(get: { sub.on }, set: { on in Task { await hub.subhub([on ? "on" : "off", sub.name]) } }))
@@ -83,6 +87,13 @@ struct MainView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button("Claude Account or Organization…") { hub.terminal(["signin", "claude", "--new"]) }
+                    Button("Codex Account…") {
+                        if hub.status?.needsCodexUpdate == true {
+                            hub.message = "Choose + → Update SubHub to \(bundledVersion) before adding a Codex account."
+                        } else {
+                            hub.terminal(["signin", "codex", "--new"])
+                        }
+                    }.disabled(hub.status == nil)
                     Button("Antigravity (Google) Account…") { hub.terminal(["signin", "gemini", "--new"]) }
                     if hub.installed {
                         Divider()

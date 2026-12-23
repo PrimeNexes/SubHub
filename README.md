@@ -137,6 +137,12 @@ subhub signin gemini --new
 
 The new sub (gemini-2, …) gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` with an SSH session in its environment, which makes agy keep that account's sign-in in a file in the folder instead of the keyring (as T3 Code does). After the sign-in SubHub checks that the keyring entry of the first account is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Each account's models come from `agy acp` (no prompt sent), its usage from `/quota`, and its runs, follow-ups and checks all use its own folder.
 
+## More than one Codex account
+
+In the macOS app, choose **+ → Codex Account…**. In a terminal, run `subhub signin codex --new`. Pick the ChatGPT account or workspace in the browser. SubHub skips duplicates.
+
+Each new account gets its own `CODEX_HOME` under `~/.subhub/accounts/codex-N`. SubHub runs `codex login` there and leaves your default `~/.codex` sign-in and settings alone. The new folder starts with a separate configuration and uses [file-based credential storage](https://developers.openai.com/codex/auth/#credential-storage). Keep its `auth.json` private.
+
 ## Updating the agent CLIs and model lists
 
 `subhub update` updates every agent CLI SubHub drives with that CLI's own update command (`claude update`, `codex update`, `agy update`, `cursor-agent update`, each found in its `--help`), shows old → new versions, then re-reads the model lists (Cursor, Antigravity, Ollama) and names new or removed models. Claude's aliases (`opus`, `sonnet`…) always run the newest model; `subhub models` shows what each one last ran as.
@@ -196,7 +202,7 @@ Agents load the plugin (skills, relay agent, hook) from their own plugin copy, w
 | Provider | How SubHub finds accounts |
 |---|---|
 | Claude Code | The default sign-in; every `~/.claude-*` folder; `~/.subhub/accounts/claude-*`; any `CLAUDE_CONFIG_DIR` in your shell profile. One email with personal and team organizations becomes two subs. |
-| Codex | `~/.codex` and any `CODEX_HOME` in your shell profile |
+| Codex | `~/.codex`, `~/.subhub/accounts/codex-*` and any `CODEX_HOME` in your shell profile |
 | Cursor | Its signed-in account |
 | Antigravity | Its signed-in Google account |
 | Ollama | Local models, while Ollama is running |

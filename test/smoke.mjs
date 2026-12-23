@@ -26,8 +26,11 @@ who(path.join(H, ".claude-team"), "main@x.com", "org-team", "Acme", "team");
 who(path.join(H, ".claude-dup"), "second@x.com", "org-second", "second's", "pro");
 fs.mkdirSync(path.join(H, ".claude-out"), { recursive: true });                              // signed out: skipped
 mk(path.join(H, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "main@x.com", organizationUuid: "org-beta", organizationName: "Beta Corp", organizationType: "claude_team" } }));
-const payload = Buffer.from(JSON.stringify({ email: "cx@x.com", "https://api.openai.com/auth": { chatgpt_plan_type: "plus" } })).toString("base64url");
-mk(path.join(H, ".codex", "auth.json"), JSON.stringify({ tokens: { id_token: `h.${payload}.s` } }));
+function codexAuth(email, plan, account_id) {
+  const payload = Buffer.from(JSON.stringify({ email, "https://api.openai.com/auth": { chatgpt_plan_type: plan } })).toString("base64url");
+  return JSON.stringify({ tokens: { id_token: `h.${payload}.s`, account_id } });
+}
+mk(path.join(H, ".codex", "auth.json"), codexAuth("cx@x.com", "plus"));
 mk(path.join(H, ".gemini", "antigravity-cli", "log", "a.log"), "applyAuthResult: email=G@x.com, authMethod=consumer\n");
 mk(path.join(H, ".cursor", "cli-config.json"), JSON.stringify({ permissions: { allow: ["Shell(ls)"], deny: [] }, version: 1 }, null, 2));
 mk(path.join(H, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify({ trustedWorkspaces: ["/x"] }));
@@ -56,7 +59,16 @@ if (tool === "claude") {
   if (a[0] === "auth") { const f = path.join(dir, "who.json"); if (fs.existsSync(f)) { process.stdout.write(fs.readFileSync(f)); process.exit(0); } j({ loggedIn: false }); process.exit(1); }
   if (a[0] === "plugin") process.exit(1);
 } else if (tool === "codex") {
-  if (a[0] === "login") { console.log(mode === "loggedout" ? "Not logged in" : "Logged in using ChatGPT"); process.exit(mode === "loggedout" ? 1 : 0); }
+  ${codexAuth}
+  const chome = process.env.CODEX_HOME || path.join(home, ".codex");
+  if (process.env.STANDIN_REQUIRE_SUB_AUTH && (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || process.env.CODEX_ACCESS_TOKEN)) process.exit(1);
+  if (a[0] === "login" && a[1] === "status") { const out = mode === "loggedout" || !fs.existsSync(path.join(chome, "auth.json")); console.log(out ? "Not logged in" : "Logged in using ChatGPT"); process.exit(out ? 1 : 0); }
+  if (a[0] === "login") {   // interactive sign-in into CODEX_HOME: STANDIN_LOGIN_EMAIL decides who signs in; unset = interrupted (Ctrl-C), STANDIN_LOGIN_QUIT = closed without finishing (exit 0)
+    if (process.env.STANDIN_LOGIN_QUIT) process.exit(0);
+    if (!process.env.STANDIN_LOGIN_EMAIL) { console.log("Login cancelled"); process.exit(130); }
+    fs.writeFileSync(path.join(chome, "auth.json"), codexAuth(process.env.STANDIN_LOGIN_EMAIL, "pro", process.env.STANDIN_LOGIN_ID));
+    console.log("Successfully logged in"); process.exit(0);
+  }
   if (a[0] === "app-server") {   // stdio JSON-RPC: initialize, account/read, account/rateLimits/read
     logCall("codex app-server");
     const win = (pct, mins, s) => ({ usedPercent: pct, windowDurationMins: mins, resetsAt: Math.floor(Date.now() / 1000) + s });
@@ -75,10 +87,10 @@ if (tool === "claude") {
   if (a[0] === "status") { console.log("Logged in as cur@x.com\\nTeam: Acme Team (id 1)"); process.exit(0); }
   if (a[0] === "--list-models") { console.log("Available models\\n\\nauto - Auto (default)\\ngpt-5.3-codex-high - Codex 5.3 High\\nclaude-opus-5-thinking-high - Claude Opus 5 1M Thinking"); process.exit(0); }
 } else if (tool === "agy") {
-  // a second account: --gemini_dir <folder> (or acp --gemini-dir) with SSH_CONNECTION set; signed in when <folder>/antigravity-cli/oauth-token exists
+  // a second account: --gemini_dir <folder> (or acp --gemini-dir) with AGY_CLI_FORCE_FILE_TOKEN_STORAGE set (agy 1.5.16+ ignores the SSH hint); signed in when <folder>/antigravity-cli/oauth-token exists
   const gi = a.findIndex((x) => x === "--gemini_dir" || x === "--gemini-dir"), gdir = gi >= 0 ? a[gi + 1] : "";
   if (gi >= 0) a.splice(gi, 2);
-  const gsigned = !gdir || (process.env.SSH_CONNECTION && fs.existsSync(path.join(gdir, "antigravity-cli", "oauth-token")));
+  const gsigned = !gdir || (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE && fs.existsSync(path.join(gdir, "antigravity-cli", "oauth-token")));
   globalThis.GDIR = gdir;
   if (a[0] === "acp") {   // ACP: initialize, session/new with the account's models; no prompt
     logCall("agy acp " + (gdir ? "dir" : "default")); let buf = "";
@@ -88,7 +100,7 @@ if (tool === "claude") {
     await new Promise(() => {});
   }
   if (gdir && !a.length) {   // interactive sign-in: STANDIN_LOGIN_EMAIL decides who signs in; unset = gave up
-    if (process.env.STANDIN_LOGIN_EMAIL && process.env.SSH_CONNECTION) { fs.mkdirSync(path.join(gdir, "antigravity-cli", "log"), { recursive: true }); fs.writeFileSync(path.join(gdir, "antigravity-cli", "oauth-token"), "x"); fs.writeFileSync(path.join(gdir, "antigravity-cli", "log", "cli-0.log"), "applyAuthResult: email=" + process.env.STANDIN_LOGIN_EMAIL + ", tier=pro\\n"); }
+    if (process.env.STANDIN_LOGIN_EMAIL && process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE) { fs.mkdirSync(path.join(gdir, "antigravity-cli", "log"), { recursive: true }); fs.writeFileSync(path.join(gdir, "antigravity-cli", "oauth-token"), "x"); fs.writeFileSync(path.join(gdir, "antigravity-cli", "log", "cli-0.log"), "applyAuthResult: email=" + process.env.STANDIN_LOGIN_EMAIL + ", tier=pro\\n"); }
     process.exit(0);
   }
   if (gdir && !gsigned && a.includes("-p")) { console.log("Authentication required. Please visit the URL to log in:"); process.exit(1); }
@@ -152,7 +164,7 @@ else {
   if (brief.includes("SLOW")) for (const s of "ABCDEF") { out.tool("step " + s); await sleep(400); }
   if (brief.includes("EDIT")) fs.writeFileSync("made.txt", "hi");
   const r = resumed ? " resumed:" + resumed : "";
-  out.end(tool === "agy" ? "gemini ran: " + brief.split("\\n")[1] + r + (globalThis.GDIR ? " [dir=" + globalThis.GDIR + " ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]" : " [default ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]") : JSON.stringify({ tool, argv: a, resumed, dir: process.env.CLAUDE_CONFIG_DIR || "default", token: process.env.CLAUDE_CODE_OAUTH_TOKEN || "none", bg: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS || "" }));
+  out.end(tool === "agy" ? "gemini ran: " + brief.split("\\n")[1] + r + (globalThis.GDIR ? " [dir=" + globalThis.GDIR + " ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]" : " [default ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]") : JSON.stringify({ tool, argv: a, resumed, dir: process.env.CLAUDE_CONFIG_DIR || "default", token: process.env.CLAUDE_CODE_OAUTH_TOKEN || "none", bg: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS || "", codexHome: process.env.CODEX_HOME || "" }));
 }
 }
 `);
@@ -187,7 +199,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 
 // ---------- running the engine (async, so the stand-in server keeps answering)
 const baseEnv = { ...process.env, HOME: H, USERPROFILE: H, PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}`, SUBHUB_MARKET: ROOT };
-for (const v of ["CLAUDECODE", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "SUBHUB_DEPTH", "SUBHUB_HOOK", "OLLAMA_API_KEY"]) delete baseEnv[v];
+for (const v of ["CLAUDECODE", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "SUBHUB_DEPTH", "SUBHUB_HOOK", "OLLAMA_API_KEY"]) delete baseEnv[v];
 const sh = (args, { env = {}, input, cwd = WORK } = {}) => new Promise((resolve) => {
   const c = spawn(process.execPath, [ENGINE, ...args], { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
   let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
@@ -616,6 +628,60 @@ fs.rmSync(G2, { recursive: true, force: true }); await sh(["status", "--refresh"
 r = await sh(["signin", "gemini", "--new"], { env: { STANDIN_LOGIN_EMAIL: "new@x.com" } });
 ok(r.code === 0 && /gemini-2: new@x\.com\. Test it with: subhub check gemini-2/.test(r.out) && !/isn't right/.test(r.out), "signin gemini --new adds gemini-2 in its own folder, gemini-1 untouched", r.out + r.err);
 fs.rmSync(G2, { recursive: true, force: true }); await sh(["status", "--refresh"]);
+
+// 6e. signin codex --new: a second Codex account in its own CODEX_HOME (~/.subhub/accounts/codex-2), default sign-in untouched
+const CX2 = path.join(H, ".subhub", "accounts", "codex-2"), CDEF = path.join(H, ".codex", "auth.json"), cdef0 = rd(CDEF);
+const cxSubs = async () => {
+  const s = await sh(["status", "--json", "--refresh"]);
+  return Object.fromEntries(JSON.parse(s.out).subs.filter((x) => x.provider === "codex").map((x) => [x.name, x]));
+};
+const sameDir = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; } };
+for (const [env, what] of [[{}, "interrupted (exit 130)"], [{ STANDIN_LOGIN_QUIT: "1" }, "closed without signing in (exit 0)"], [{ STANDIN_LOGIN_EMAIL: "cx@x.com" }, "the same account as codex-1"]]) {
+  r = await sh(["signin", "codex", "--new"], { env }); const cs = await cxSubs();
+  ok(r.code !== 0 && !fs.existsSync(CX2) && Object.keys(cs).join() === "codex-1" && rd(CDEF) === cdef0, `signin codex --new: ${what} fails and adds no sub`, JSON.stringify([r.code, r.out, r.err, Object.keys(cs)]));
+}
+r = await sh(["signin", "codex", "--new"], { env: { STANDIN_LOGIN_EMAIL: "cx2@x.com" } });
+let cs = await cxSubs();
+ok(r.code === 0 && r.out.includes("codex-2") && fs.existsSync(path.join(CX2, "auth.json")) && rd(CDEF) === cdef0, "signin codex --new signs a different account in to ~/.subhub/accounts/codex-2, default auth.json unchanged", r.out + r.err);
+ok(cs["codex-2"]?.email === "cx2@x.com" && cs["codex-2"].state === "ok" && sameDir(cs["codex-2"].folder, CX2) && cs["codex-1"]?.email === "cx@x.com" && cs["codex-1"].state === "ok", "status --refresh: codex-2 found in its own folder, codex-1 unchanged", JSON.stringify(cs));
+const homeOf = (out) => JSON.parse(out.split("\n")[0]).codexHome;
+const cxCaller = { CODEX_THREAD_ID: "caller", CODEX_HOME: CX2 };
+r = await sh(["list"], { env: cxCaller });
+ok(!r.out.includes("| codex-2 |") && r.out.includes("| codex-1 |"), "Codex can choose its other account from the list");
+r = await sh(["ask", "codex-2", "default", "hi"], { env: cxCaller });
+ok(r.code === 6, "a Codex session cannot delegate to its own account", r.err);
+const cxKeys = { STANDIN_REQUIRE_SUB_AUTH: "1", OPENAI_API_KEY: "test", CODEX_API_KEY: "test", CODEX_ACCESS_TOKEN: "test" };
+r = await sh(["ask", "codex-2", "default", "hi"], { env: { CODEX_THREAD_ID: "caller", ...cxKeys } });
+ok(r.code === 0 && sameDir(homeOf(r.out), CX2), "default Codex can use codex-2 without passing on caller credentials", r.err);
+if (r.code === 0) {
+  r = await sh(["ask", "--continue", jobOf(r), "more"], { env: { CODEX_THREAD_ID: "caller", ...cxKeys } });
+  ok(r.code === 0 && sameDir(homeOf(r.out), CX2), "Codex follow-ups keep using the selected account", r.err);
+}
+for (const [env, what] of [[{}, ""], [{ CODEX_HOME: path.join(H, ".codex-other") }, " (caller has another CODEX_HOME)"]]) {
+  fs.mkdirSync(path.join(H, ".codex-other"), { recursive: true });
+  r = await sh(["ask", "codex-2", "default", "hi"], { env }); ok(r.code === 0 && sameDir(homeOf(r.out), CX2), `ask codex-2 runs with its own CODEX_HOME${what}`, r.out + r.err);
+}
+r = await sh(["ask", "codex-1", "default", "hi"], { env: { CODEX_HOME: path.join(H, ".codex-other") } }); ok(r.code === 0 && homeOf(r.out) === "", "ask codex-1 still runs on the default sign-in", r.out + r.err);
+fs.rmSync(path.join(H, ".codex-other"), { recursive: true, force: true });
+const cx2file = path.join(CX2, "auth.json");
+mk(cx2file, codexAuth("cx2@x.com", "plus", "workspace-1"));
+cs = await cxSubs();
+ok(cs["codex-2"]?.state === "ok" && cs["codex-2"].label === "ChatGPT Plus", "Codex upgrades an old plan pin to an account ID across personal plan changes");
+mk(cx2file, codexAuth("cx2@x.com", "pro", "workspace-1"));
+cs = await cxSubs();
+ok(cs["codex-2"]?.state === "ok" && cs["codex-2"].label === "ChatGPT Pro", "the same Codex account stays ready when its plan changes");
+mk(cx2file, codexAuth("cx2@x.com", "pro", "workspace-2"));
+r = await sh(["ask", "codex-2", "default", "hi"]);
+ok(r.code === 10 && (await cxSubs())["codex-2"]?.state.startsWith("changed:"), "a different Codex workspace on the same email is blocked even before refresh", r.out + r.err);
+mk(cx2file, codexAuth("cx2@x.com", "pro", "workspace-1"));
+await cxSubs();
+// removed, then a new one: the removed account's saved sign-in is never overwritten
+const c2auth = rd(path.join(CX2, "auth.json"));
+await sh(["remove", "codex-2"]);
+r = await sh(["signin", "codex", "--new"], { env: { STANDIN_LOGIN_EMAIL: "cx3@x.com" } }); cs = await cxSubs();
+const c3 = Object.values(cs).find((x) => x.email === "cx3@x.com");
+ok(r.code === 0 && rd(path.join(CX2, "auth.json")) === c2auth && c3 && !sameDir(c3.folder, CX2) && !Object.values(cs).some((x) => x.email === "cx2@x.com") && rd(CDEF) === cdef0, "signin codex --new after remove: new folder, removed codex-2's saved sign-in kept", JSON.stringify([r.out, r.err, cs]));
+for (const x of Object.values(cs)) if (x.name !== "codex-1") await sh(["remove", x.name]);
 
 // 7. install and remove
 r = await sh(["install"], { env: { SUBHUB_REPO: ROOT } });
