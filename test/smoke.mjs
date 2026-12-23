@@ -392,7 +392,7 @@ ok(!r.out.includes(`| ${claude2} |`) && new RegExp(`${claude2} \\(at its usage l
 r = await sh(["status"]); ok(new RegExp(`${claude2} .*at its usage limit until`).test(r.out) && /cursor-1 .*not authorised/.test(r.out), "status shows health per sub", r.out);
 r = await sh(["status", "--json"]); st = JSON.parse(r.out);
 ok(st.subs.find((s) => s.name === claude2).health.state === "limit" && st.subs.find((s) => s.name === claude2).health.usable === false && st.subs.find((s) => s.name === teamSub).health.usable === true, "status --json shows health per sub");
-await sh(["hook", "pretool"], { input: JSON.stringify({ session_id: "h", tool_name: "Agent", tool_input: { subagent_type: "general-purpose", prompt: "p-health" } }) });
+await sh(["hook", "pretool"], { env: { SUBHUB_HOOK: "1" }, input: JSON.stringify({ session_id: "h", tool_name: "Agent", tool_input: { subagent_type: "general-purpose", prompt: "p-health" } }) });
 ok(calls().length === c0, "plain list, status and the hook never start a CLI", JSON.stringify(calls().slice(c0)));
 // ask: fails fast on a known limit, --force tries anyway (and learns)
 r = await sh(["ask", claude2, "default", "hi"]);
@@ -423,7 +423,11 @@ const call = (type, prompt = "find the API endpoints", session = "sess-1", tool 
 const denied = (r) => { try { const o = JSON.parse(r.out).hookSpecificOutput; return r.code === 0 && o.hookEventName === "PreToolUse" && o.permissionDecision === "deny" && /subhub:relay/.test(o.permissionDecisionReason) && /repeat this exact call/.test(o.permissionDecisionReason); } catch { return false; } };
 const quiet = (r) => r.code === 0 && r.out === "" && r.err === "";
 const INST = path.join(H, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC = fs.readFileSync(ENGINE, "utf8"); mk(INST, ENGINE_SRC);   // `subhub` on PATH, the same version
-r = await hook(call("general-purpose")); ok(denied(r), "hook: general-purpose is denied once, pointing at subhub:relay", JSON.stringify(r));
+r = await hook(call("general-purpose", "p-default")); ok(quiet(r), "hook: off by default, so built-in sub-agents just run", JSON.stringify(r));
+r = await sh(["status"]); ok(/redirect hook: off .*"hook": true/.test(r.out), "status shows the hook off, and how to turn it on", r.out);
+r = await hook(call("general-purpose", "p-env1"), { env: { SUBHUB_HOOK: "1" } }); ok(denied(r), "hook: SUBHUB_HOOK=1 turns it on", JSON.stringify(r));
+const cfg0 = JSON.stringify({ ...JSON.parse(rd(CFGF) || "{}"), hook: true }); mk(CFGF, cfg0);   // on from here to the end
+r = await hook(call("general-purpose")); ok(denied(r), 'hook: "hook": true in config.json: general-purpose is denied once, pointing at subhub:relay', JSON.stringify(r));
 r = await hook(call("general-purpose")); ok(quiet(r), "hook: the same call again (same session and prompt) is allowed", JSON.stringify(r));
 r = await hook(call("general-purpose", "find the API endpoints", "sess-2")); ok(denied(r), "hook: the same prompt in another session is denied once");
 r = await hook(call("Explore", "p-explore")); ok(denied(r), "hook: Explore is denied once");
@@ -433,13 +437,11 @@ for (const t of ["subhub:relay", "code-reviewer", "fork", "Plan", "my-plugin:wor
 r = await hook({ ...call("general-purpose", "p-bash"), tool_name: "Bash", tool_input: { command: "ls" } }); ok(quiet(r), "hook: other tools are allowed");
 r = await hook(call("general-purpose", "p-depth"), { env: { SUBHUB_DEPTH: "1" } }); ok(quiet(r), "hook: inside a sub (SUBHUB_DEPTH) it allows");
 r = await hook(call("general-purpose", "p-env"), { env: { SUBHUB_HOOK: "0" } }); ok(quiet(r), "hook: SUBHUB_HOOK=0 turns it off");
-const cfg0 = rd(CFGF);
-fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0 || "{}"), hook: false })); r = await hook(call("general-purpose", "p-cfg")); ok(quiet(r), 'hook: "hook": false in config.json turns it off');
-r = await sh(["status"]); ok(/redirect hook: off/.test(r.out), "status shows the hook off", r.out);
-fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0 || "{}"), hook_types: ["code-reviewer"] }));
+fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0), hook: false })); r = await hook(call("general-purpose", "p-cfg")); ok(quiet(r), 'hook: "hook": false in config.json turns it off');
+fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0), hook_types: ["code-reviewer"] }));
 r = await hook(call("code-reviewer", "p-ov")); const r2 = await hook(call("general-purpose", "p-ov2"));
 ok(denied(r) && quiet(r2), "hook: hook_types in config.json replaces the redirect list", JSON.stringify([r, r2]));
-if (cfg0 === null) fs.rmSync(CFGF, { force: true }); else fs.writeFileSync(CFGF, cfg0);
+fs.writeFileSync(CFGF, cfg0);
 r = await sh(["status", "--json"]); st = JSON.parse(r.out); ok(st.hook?.on === true && st.hook.types.includes("Explore") && st.hook.loaded === false, "status --json reports the hook", JSON.stringify(st.hook));
 r = await sh(["status"]); ok(/redirect hook: on/.test(r.out) && /plugin manager/.test(r.out), "status shows the hook on, and that it needs the plugin manager install", r.out);
 for (const [bad, name] of [["{not json", "bad JSON"], ["", "empty stdin"], ['{"tool_name":"Agent","tool_input":"x"}', "tool_input not an object"], ['{"tool_name":"Agent","tool_input":{"subagent_type":7,"prompt":{"a":1}},"surprise":[1]}', "odd and unknown fields"], ["[]", "a JSON array"]]) {
@@ -452,11 +454,11 @@ const reg2 = (extra = []) => mk(REG2, JSON.stringify({ refreshed: Date.now(), su
   { name: "claude-2", provider: "claude", dir: path.join(H2, ".claude-b"), email: "b@x.com", org: "org-b", label: "Claude Pro", state: "ok" },
   { name: "gemini-1", provider: "gemini", dir: "", email: "g@x.com", org: "google", label: "Google account", state: "signedout" },
   { name: "ollama-1", provider: "ollama", dir: "", email: "this computer", org: "local", label: "Ollama", state: "stopped" }, ...extra] }));
-reg2(); mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-2": { on: false } }, order: [] })); mk(path.join(H2, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC);
+reg2(); mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-2": { on: false } }, order: [], hook: true })); mk(path.join(H2, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC);
 r = await hook(call("general-purpose", "p-none"), { home: H2 }); ok(quiet(r), "hook: no usable sub (own account, off, signed out, stopped): allowed", JSON.stringify(r));
 r = await hook(call("general-purpose", "p-none"), { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b"), CLAUDE_CODE_USER_EMAIL: "Main@x.com", CLAUDE_CODE_ORGANIZATION_UUID: "org-main" } });
 ok(quiet(r), "hook: the caller's own account by email is not a usable sub");
-mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-1": { on: false } }, order: [] }));
+mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-1": { on: false } }, order: [], hook: true }));
 r = await hook(call("general-purpose", "p-own"), { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b") } }); ok(quiet(r), "hook: the caller's own account by folder is not a usable sub", JSON.stringify(r));
 r = await hook(call("general-purpose", "p-own"), { home: H2 }); ok(denied(r), "hook: another Claude account that is on and ok is a usable sub");
 reg2([{ name: "codex-1", provider: "codex", dir: "", email: "cx@x.com", org: "plus", label: "ChatGPT Plus", state: "ok" }]);
@@ -489,7 +491,7 @@ ok(tHook < 1500 && tHook - tNode < 300, "hook: fast (median well under Node star
 // the plugin's agent and hooks files
 const agentMd = rd(path.join(PLUG, "agents", "relay.md")) || "", fm = agentMd.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || "";
 const fmv = (k) => fm.match(new RegExp(`^${k}:\\s*(.*)$`, "m"))?.[1]?.trim();
-ok(fmv("name") === "relay" && fmv("model") === "haiku" && fmv("tools") === "Bash" && /^".*general-purpose.*"$/.test(fmv("description") || ""), "plugin agent agents/relay.md: name relay, haiku, Bash only, quoted description", fm.slice(0, 200));
+ok(fmv("name") === "relay" && fmv("model") === "haiku" && fmv("tools") === "Bash" && /^"An optional sub-agent .*"$/.test(fmv("description") || "") && !/instead of general-purpose/.test(fm), "plugin agent agents/relay.md: name relay, haiku, Bash only, quoted description that leaves the choice to Claude", fm.slice(0, 200));
 ok(/subhub ask --bg/.test(agentMd) && /subhub job wait <job id> 540/.test(agentMd) && /--continue/.test(agentMd) && /SUBHUB_RELAY_FAILED/.test(agentMd) && /at most ONE other sub/.test(agentMd), "relay agent: bg ask, bounded waits, follow-ups, one fallback, fixed failure line");
 let hj = null; try { hj = JSON.parse(rd(path.join(PLUG, "hooks", "hooks.json"))); } catch {}
 const hk = hj?.hooks?.PreToolUse?.[0], hcmd = hk?.hooks?.[0]?.command || "";
@@ -515,7 +517,7 @@ r = await sh(["connect", "all"]);
 ok(r.out.includes(`always-on rule in ${CMD}`) && r.out.includes(`always-on rule in ${GMD}`) && /Cursor: connected; no global rules file/.test(r.out), "connect says which file has the rule", r.out);
 for (const [f, orig, name] of [[CMD, CMD0, "Claude Code"], [AMD, AMD0, "Codex"]]) {
   const t = read(f) || "";
-  ok(t.startsWith(orig) && blocks(t) === 1 && t.includes("Run `subhub list` once per task") && t.trimEnd().endsWith("<!-- subhub:end -->"), `${name}: rule added after the existing content`, JSON.stringify(t.slice(0, 120)));
+  ok(t.startsWith(orig) && blocks(t) === 1 && t.includes("run `subhub list` once per task") && t.includes("It's your choice") && !/Before starting a built-in sub-agent|fully used/.test(t) && t.trimEnd().endsWith("<!-- subhub:end -->"), `${name}: rule added after the existing content`, JSON.stringify(t.slice(0, 120)));
   ok(read(f + ".subhub-backup") === orig, `${name}: original backed up`);
 }
 ok(/\r\n<!-- subhub:start[^\n]*\r\n## /.test(read(AMD)), "Codex: CRLF file gets CRLF lines");
@@ -565,7 +567,7 @@ r = await sh(["usage", "--json"]); let uj = {}; try { uj = JSON.parse(r.out); } 
 const urow = (n) => (uj.subs || []).find((x) => x.name === n) || {};
 ok(urow(claude2).left === 74 && urow(claude2).freeSlots === 6 && urow("gemini-1").left === 60, "usage --json: headroom and free parallel slots per sub", r.out);
 c0 = calls().length; r = await sh(["list"]);
-ok(/## Usage and plan/.test(r.out) && new RegExp(`\\*\\*${claude2}\\*\\*: 5h 26% used, resets .* \\(in 1h 5\\dm\\)`).test(r.out) && /free slots/.test(r.out) && /Use first \(headroom expires soon\): .*gemini-1/.test(r.out) && calls().length === c0, "list: usage and plan section, soon-expiring headroom first, no CLI started", r.out.split("## Usage and plan")[1]);
+ok(/## Usage and plan/.test(r.out) && new RegExp(`\\*\\*${claude2}\\*\\*: 5h 26% used, resets .* \\(in 1h 5\\dm\\)`).test(r.out) && /free slots/.test(r.out) && /Headroom that expires soon.*: .*gemini-1/.test(r.out) && calls().length === c0, "list: usage and plan section, soon-expiring headroom first, no CLI started", r.out.split("## Usage and plan")[1]);
 ok(r.out.indexOf(`| ${claude2} |`) > r.out.indexOf("| gemini-1 |"), "list: subs whose headroom expires soonest come first", r.out.split("## Models")[0]);
 fs.writeFileSync(MODEF.claude2, "limitquiet"); r = await sh(["check", claude2, "--json"]); let lq = {}; try { lq = JSON.parse(r.out).subs[0]; } catch {}
 ok(lq.result === "limit" && lq.resets > Date.now() && usage()[claude2].windows["5h"].used === 110, "check: a used-up window seen only in the run's rate-limit events is 'limit', not 'failing'", r.out + r.err);
@@ -583,11 +585,11 @@ r = await sh(["statusline"], { env: { CLAUDE_CONFIG_DIR: C2 }, input: JSON.strin
 ok(r.out.trim() === "MYLINE" && usage()[claude2].windows["5h"].used === 30 && usage()[claude2].via === "statusline", "statusline: records rate_limits for that folder's account and prints the user's own status line", r.out + JSON.stringify(usage()[claude2]));
 const asHost = { CLAUDECODE: "1", CLAUDE_CONFIG_DIR: C2 };
 r = await sh(["usage", "--json"], { env: asHost }); let adv = {}; try { adv = JSON.parse(r.out).advice; } catch {}
-ok(adv.mode === "spend" && /resets .* use it now/i.test(adv.text), "host advice: own window resets soon with room left: spend it", JSON.stringify(adv));
+ok(adv.mode === "spend" && /resets .*what's unused then is lost/.test(adv.text), "host advice: own window resets soon with room left", JSON.stringify(adv));
 r = await hook(call("general-purpose", "p-spend"), { env: asHost }); ok(quiet(r), "hook: lets built-in sub-agents run while the own account should be used up before its reset", JSON.stringify(r));
 await sh(["statusline"], { env: { CLAUDE_CONFIG_DIR: C2 }, input: JSON.stringify({ rate_limits: { five_hour: { used_percentage: 91, resets_at: soon + 3600 } } }) });
 r = await sh(["usage", "--json"], { env: asHost }); try { adv = JSON.parse(r.out).advice; } catch {}
-ok(adv.mode === "save" && /91% of its 5h limit/.test(adv.text), "host advice: own account near its limit: delegate everything", JSON.stringify(adv));
+ok(adv.mode === "save" && /91% of its 5h limit/.test(adv.text), "host advice: own account near its limit: subs can take work off it", JSON.stringify(adv));
 await sh(["disconnect", "claude"]); st2 = JSON.parse(rdf(S2));
 ok(st2.statusLine?.command === "echo MYLINE" && st2.statusLine.padding === 1, "disconnect claude restores the user's own status line", JSON.stringify(st2));
 await sh(["connect", "claude", "--no-statusline"]); ok(JSON.parse(rdf(S2)).statusLine.command === "echo MYLINE", "connect --no-statusline leaves the status line alone");

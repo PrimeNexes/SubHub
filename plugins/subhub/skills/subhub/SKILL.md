@@ -1,12 +1,14 @@
 ---
 name: subhub
-description: Hand work to the user's other AI subscriptions (other Claude accounts, Codex, Cursor, Antigravity/Gemini, Ollama local or cloud models) through SubHub. Each sub is a full agent that can read and edit files, run commands and research. Use for side or parallel work, a second-opinion review from another model family, very long documents or PDFs, web research, bulk or private work, or after a usage-limit error. Use it instead of running claude, codex, agy or cursor-agent yourself.
+description: Hand work to the user's other AI subscriptions (other Claude accounts, Codex, Cursor, Antigravity/Gemini, Ollama local or cloud models) through SubHub. Each sub is a full agent that can read and edit files, run commands and research. Optional: use it when the user asks for a sub, or when you decide one would help, for example for side or parallel work, a second-opinion review from another model family, very long documents or PDFs, web research, bulk or private work, or after a usage-limit error. Use it instead of running claude, codex, agy or cursor-agent yourself.
 allowed-tools: Bash(subhub *)
 ---
 
 # SubHub: delegate to the user's other AI subscriptions
 
 Always run the command as plain `subhub …`, one command per call, with nothing chained before or after it (no `||`, `&&`, `;` or pipes): that's what the user allowed to run without a prompt. If `subhub` isn't found, tell the user to install SubHub: `node <this skill's folder>/../../bin/subhub.mjs install` (needs Node.js 18+; macOS, Linux and Windows).
+
+Using a sub is your choice, unless the user asked for one. Doing the work yourself or with built-in sub-agents is always fine. When you do want a sub:
 
 1. Run `subhub list` once per task. It shows the user's ready subs in their order of preference: account, what each is for, what it can and can't do, and its models. Never pick a sub that is the account you are running as (SubHub refuses it anyway), and never one listed under "Not ready" (at its usage limit, out of credits, not authorised for headless runs, or failing) or turned off.
 2. Run one sub. Put the brief between the two marker lines; the last line must be exactly SUBHUB_BRIEF_END:
@@ -24,17 +26,17 @@ To run in another folder (a git worktree you made for it): `subhub ask --in <fol
 ## Choosing
 - Match the task to "Use it for" and check "Can do, and limits". When several fit, prefer the one listed first: the table is sorted by usage (headroom that resets soonest first, then most headroom; unknown usage last).
 
-## Usage, resets and planning: use every sub fully
+## Usage, resets and planning
 `subhub list` ends with "Usage and plan"; `subhub usage` shows the same, fresher (it re-reads Codex and Antigravity limits, free, no prompt). For every account, yours included: each limit window (5h, weekly, per model group), % used, reset time, jobs running, and free parallel slots.
-- Plan before a big task: split it into independent pieces and spread them across subs in parallel (`subhub ask --bg`), up to each sub's free slots. Free slots come from what one job has cost that account before, or from its headroom.
-- Use headroom before it's lost: a sub listed under "Use first" has lots unused that resets within 2 hours. Give it work now.
-- Your own account: follow its line. Near its limit (85%+ of 5h, or 90%+ of the week): delegate everything delegable and keep your own turns short until it resets. Resetting within about 75 minutes with 40%+ left: that headroom is lost at the reset, so use it now; your built-in sub-agents are fine then (the SubHub hook lets them through), and subs still take extra parallel work.
+- For a big task you can split it into independent pieces and run them across subs in parallel (`subhub ask --bg`), up to each sub's free slots. Free slots come from what one job has cost that account before, or from its headroom.
+- A sub listed under "Headroom that expires soon" has lots unused that resets within 2 hours. If you're going to use a sub, pick one of these first.
+- Your own account has a line too. Near its limit (85%+ of 5h, or 90%+ of the week), subs can take work off it until it resets. Resetting within about 75 minutes with 40%+ left: that headroom is lost at the reset, so your own built-in sub-agents cost little then.
 - Over 85% of a window: one small job at most on that sub. A window at 100% puts the sub under "Not ready" until it resets.
 - A per-model-group limit (for example Antigravity's "Claude/GPT 7d") only blocks that group's models on that sub: pick a model from another group.
 - Cursor and Ollama don't report usage: treat them as unknown, after subs with known headroom.
 - If a sub fails, stalls or reports a usage limit, try one other sub once, then do the work yourself (or with a built-in sub-agent). Never retry the same sub, and never loop through subs. After a limit or credits error (or exit 9), don't use that sub again in this task: SubHub has recorded it and lists it as not ready until its reset time.
 - `subhub check` re-tests which subs actually work (it sends each a tiny test prompt, which uses a little of its usage). It's for the user; run it only when the user asks. (A timeout or stall of a job that got somewhere can instead be continued once with `--continue`.)
-- In Claude Code with the SubHub plugin, the simplest way to delegate is the Agent tool with subagent_type `subhub:relay`: it runs these steps on a cheap model and returns the sub's answer and job id. Optional first line of its prompt: `use: <sub> [model]`, or `continue: <job id>` for a follow-up.
+- In Claude Code with the SubHub plugin, the simplest way to use a sub is the Agent tool with subagent_type `subhub:relay`: it runs these steps on a cheap model and returns the sub's answer and job id. Optional first line of its prompt: `use: <sub> [model]`, or `continue: <job id>` for a follow-up.
 - Pick the model per task: the strongest for hard, long or high-stakes work, a fast one for simple or bulk work, a big-context one for huge inputs. A different model family gives a more independent second opinion. When the user picked a sub's model, pass default unless the task needs another. Quote ids with brackets, like 'opus[1m]'.
 - Independent pieces can run at the same time: start each with `subhub ask --bg …`, one per sub, then collect them.
 

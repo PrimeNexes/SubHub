@@ -19,7 +19,7 @@ Edit only this file, with your file-edit tool so the user sees the change. Keep 
 
 ```json
 { "subs": { "gemini-1": { "on": true, "use_for": "Web research only", "model": "default", "notes": "Answer in bullet points." } },
-  "order": ["codex-1", "claude-2"], "notes": "Answer tersely.", "hook": true }
+  "order": ["codex-1", "claude-2"], "notes": "Answer tersely.", "hook": false }
 ```
 
 | Field | Meaning |
@@ -30,7 +30,7 @@ Edit only this file, with your file-edit tool so the user sees the change. Keep 
 | `notes` | added to every brief for this sub, under 2,000 characters |
 | `order` | sub names, most preferred first |
 | `notes` (top level) | added to every brief for every sub, follow-ups included. Use it for rules all subs should follow, such as an answer style (terse "caveman" replies). Sub hooks are off, so a style plugin in the sub's own agent doesn't load: put the style here |
-| `hook` | Claude Code only. false: turns off the redirect hook that sends generic built-in sub-agents (general-purpose, Explore) to the `subhub:relay` agent. Default on. `SUBHUB_HOOK=0` in the environment also turns it off |
+| `hook` | Claude Code only. true: turns on the redirect hook, which blocks a generic built-in sub-agent (general-purpose, Explore) once and points Claude at the `subhub:relay` agent. Default off: Claude decides for itself when to use a sub. `SUBHUB_HOOK=1` or `0` in the environment overrides it |
 | `statusline` | Claude Code only. false: don't put SubHub's tap in front of the Claude Code status line (the tap records the session account's usage and reset times, then runs the user's own status line). `connect claude --no-statusline` or `SUBHUB_STATUSLINE=0` also skip it |
 | `hook_types` | Claude Code only. The sub-agent types the hook redirects, replacing the default `["general-purpose", "Explore", "claude", ""]` (`""` = a call with no type) |
 
@@ -46,4 +46,4 @@ Changes apply on the next `subhub ask` call.
 - Add another Antigravity (Google) account: `subhub signin gemini --new`. It gets its own folder (`~/.subhub/accounts/gemini-N`) and keeps its sign-in in a file there, so the first account's sign-in (the system keyring) is untouched; SubHub checks that afterwards.
 - Stop using a sub: `subhub remove <sub>`
 - Connect or disconnect an agent: `subhub connect <claude|codex|gemini|cursor|all>`, `subhub disconnect …`
-- Connecting also adds a short always-on rule (between `<!-- subhub:start` and `<!-- subhub:end -->`) to that agent's global rules file, so it uses subs before built-in sub-agents: `~/.claude/CLAUDE.md`, Codex's `AGENTS.md`, `~/.gemini/config/AGENTS.md`; Cursor has none. `subhub status` shows where. To connect without it: `subhub connect <agent> --no-rules`. To remove it: `subhub disconnect <agent>`, or delete the marked lines. Don't edit inside the markers: the next connect replaces them.
+- Connecting also adds a short always-on rule (between `<!-- subhub:start` and `<!-- subhub:end -->`) to that agent's global rules file, so it knows subs are there and that using them is its choice: `~/.claude/CLAUDE.md`, Codex's `AGENTS.md`, `~/.gemini/config/AGENTS.md`; Cursor has none. `subhub status` shows where. To connect without it: `subhub connect <agent> --no-rules`. To remove it: `subhub disconnect <agent>`, or delete the marked lines. Don't edit inside the markers: the next connect replaces them.

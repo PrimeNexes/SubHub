@@ -587,7 +587,7 @@ function usageRank(a, b, now = Date.now()) {
   return ub.left - ua.left;
 }
 /** Advice for the account the calling agent runs on. mode: spend (it resets soon with room left: use it now),
- * save (near a limit: delegate everything), normal, unknown. */
+ * save (near a limit: subs can take work off it), normal, unknown. Information for the agent, never an order. */
 function hostAdvice(host, now = Date.now()) {
   if (!host) return { mode: "unknown", text: "" };
   const u = usageOf(host.name, now), who = `Your own account (${host.name}, ${host.email})`;
@@ -595,15 +595,15 @@ function hostAdvice(host, now = Date.now()) {
   const five = u.five, week = u.wins.find((w) => w.id === "7d" && !w.group);
   if ((five && five.used >= 85) || (week && week.used >= 90)) {
     const w = five && five.used >= 85 ? five : week;
-    return { mode: "save", text: `${who} is at ${Math.round(w.used)}% of its ${w.label} limit${w.resets ? `, resets ${when(w.resets)} (in ${inTime(w.resets, now)})` : ""}. Hand every delegable piece to subs and keep your own turns short until then.` };
+    return { mode: "save", text: `${who} is at ${Math.round(w.used)}% of its ${w.label} limit${w.resets ? `, resets ${when(w.resets)} (in ${inTime(w.resets, now)})` : ""}. Subs can take work off it until then.` };
   }
   if (five?.resets && five.resets - now <= 4500000 && five.used <= 60 && (!week || week.used < 80))
-    return { mode: "spend", text: `${who} has ${Math.round(100 - five.used)}% of its 5h window left and it resets ${when(five.resets)} (in ${inTime(five.resets, now)}); what's unused then is lost. Use it now: your own built-in sub-agents are fine until the reset. Subs still take extra parallel work.` };
-  return { mode: "normal", text: `${who}: ${usageText(u, now)}. Delegate as usual to save it.` };
+    return { mode: "spend", text: `${who} has ${Math.round(100 - five.used)}% of its 5h window left and it resets ${when(five.resets)} (in ${inTime(five.resets, now)}); what's unused then is lost, so your own built-in sub-agents cost you little until then.` };
+  return { mode: "normal", text: `${who}: ${usageText(u, now)}.` };
 }
-/** The "Usage and plan" section of subhub list: windows and resets per sub, parallel slots, what to use first. */
+/** The "Usage and plan" section of subhub list: windows and resets per sub, parallel slots, whose headroom expires first. */
 function planLines(reg, ready, now = Date.now()) {
-  const out = ["", "## Usage and plan", "", "Aim: use every ready sub fully. Run independent pieces in parallel across subs, up to each sub's free slots; give the most work to subs whose headroom resets soonest (unused headroom is lost at reset). Before a big batch, run `subhub usage` again: it updates as jobs run."];
+  const out = ["", "## Usage and plan", "", "Using subs is your choice; this is here to plan with if you do. Independent pieces can run in parallel across subs, up to each sub's free slots. Unused headroom is lost at its reset. `subhub usage` shows fresher numbers: they change as jobs run."];
   const host = reg.subs.find((s) => isCaller(s)), run = runningJobs();
   const adv = hostAdvice(host, now); if (adv.text) out.push("", adv.text);
   out.push("");
@@ -615,7 +615,7 @@ function planLines(reg, ready, now = Date.now()) {
     const extra = [run[s.name] ? `${run[s.name]} running` : "", `${n} free slot${n === 1 ? "" : "s"}`, u?.perJob ? `about ${Math.round(u.perJob * 10) / 10}% of 5h per job` : ""].filter(Boolean).join(", ");
     out.push(`- **${s.name}**: ${s.provider === "cursor" ? "Cursor doesn't report usage" : s.provider === "ollama" ? "Ollama doesn't report usage (local models are free)" : usageText(u, now)}${u?.seen ? ` (seen ${ago(now - u.seen)} ago)` : ""}. ${extra}.`);
   }
-  if (first.length) out.push("", `Use first (headroom expires soon): ${first.join(", ")}.`);
+  if (first.length) out.push("", `Headroom that expires soon, so pick these first if they fit: ${first.join(", ")}.`);
   out.push("", `Right now about ${total} more sub job${total === 1 ? "" : "s"} can run in parallel. A sub over 85% of a window: one small job at most. A window used up: that sub is listed under "Not ready".`);
   return out;
 }
@@ -1004,7 +1004,7 @@ async function cmdStatus(args) {
   }
   console.log(`Usage from Claude Code's status line: ${tap.on.length ? `on in ${tap.on.join(", ")}` : "off"}${tap.off.length ? `; not in ${tap.off.join(", ")} (subhub connect claude)` : ""}`);
   console.log("Agents:"); for (const a of agents) console.log(`  ${a.name.padEnd(12)} ${!a.installed ? "not installed" : a.connected ? "connected" : `not connected (subhub connect ${a.id})`}${a.rules ? `, always-on rule in ${a.rulesFile}` : ""}`);
-  console.log(`Claude Code redirect hook: ${hook.on ? "on" : "off"} (${hook.types.map((t) => t || "no type").join(", ") || "no types"} → ${RELAY}; "hook": false in ${CFG} or SUBHUB_HOOK=0 turns it off)${hook.loaded ? "" : ". The relay agent and the hook load only with the plugin installed through Claude Code's plugin manager, which it isn't"}`);
+  console.log(`Claude Code redirect hook: ${hook.on ? "on" : "off"} (${hook.types.map((t) => t || "no type").join(", ") || "no types"} → ${RELAY}; "hook": ${!hook.on} in ${CFG} or SUBHUB_HOOK=${hook.on ? 0 : 1} turns it ${hook.on ? "off" : "on"})${hook.loaded ? "" : ". The relay agent and the hook load only with the plugin installed through Claude Code's plugin manager, which it isn't"}`);
   if (f.length) { console.log("Found, not signed in (subhub signin claude --new --email <email>):"); for (const x of f) console.log(`  ${x.email} · ${["team", "enterprise"].includes(x.type) ? "Team " + x.orgName : "Personal"}`); }
 }
 
@@ -1604,20 +1604,19 @@ function allow(add, file, rule) {
   o.permissions.allow = add ? [...o.permissions.allow, rule] : o.permissions.allow.filter((r) => r !== rule);
   writeSettings(file, o);
 }
-// The always-on rule: a marked block in each agent's global instructions file, so the agent uses subs by default.
+// The always-on rule: a marked block in each agent's global instructions file, so the agent knows subs are there. Using them is its choice.
 // Claude Code ~/.claude/CLAUDE.md · Codex <CODEX_HOME>/AGENTS.md (AGENTS.override.md if that's the one Codex reads)
 // · Antigravity ~/.gemini/config/AGENTS.md (~/.gemini/GEMINI.md is shared with Gemini CLI) · Cursor: none (no per-user rules file).
 const RULE_START = "<!-- subhub:start", RULE_END = "<!-- subhub:end -->", RULE_STATE = path.join(SH, "rules.json");
 const RULE_BLOCK = [`${RULE_START} v${VERSION}: written by SubHub, removed by subhub disconnect -->`,
-  "## Use the user's other AI subscriptions (SubHub) first",
-  "- Before starting a built-in sub-agent, or doing delegable side work (wide file reads, research, reviews, independent edits, parallel pieces), hand the work to a ready sub with `subhub ask` (details in the subhub skill). This saves this account's usage. Run `subhub list` once per task, not before every step.",
-  "- Do it yourself or with built-in sub-agents only when `subhub list` shows no ready sub, the task is a few tool calls, the work needs this conversation's context that can't be put in a brief, or the brief would have to contain secrets.",
-  "- Plan with the \"Usage and plan\" part of `subhub list` (or `subhub usage`): it shows every account's limit windows and reset times, including your own. Spread independent pieces across subs in parallel up to each sub's free slots, use subs whose headroom resets soonest first, and follow its advice for your own account: near its limit, delegate everything; resetting soon with room left, use it now. Aim to keep every ready sub fully used.",
+  "## The user's other AI subscriptions (SubHub): there if you want them",
+  "- You can hand work to another subscription (a \"sub\") with `subhub ask` (details in the subhub skill). It's your choice: use one when you think it helps, for example for parallel or side work, a second opinion from another model family, very long documents, or when this account is near its limit. Doing the work yourself or with built-in sub-agents is always fine. If the user asks for a sub, use one.",
+  "- If you use subs: run `subhub list` once per task, not before every step. Its \"Usage and plan\" part shows every account's limits, reset times and free slots, including your own. Never put secrets in a brief.",
   "- If a sub fails, stalls or reports a usage limit, try one other sub once, then do the work yourself. Never retry the same sub in a loop.",
   "- If you are running as a sub yourself (the brief says you are a sub-agent, or SUBHUB_DEPTH is set), don't delegate.",
   "- Run `subhub` as the whole command, with nothing chained before or after it.",
   RULE_END];
-const RULE_CLAUDE = "- In Claude Code, delegate with the Agent tool and subagent_type `subhub:relay` (it passes your prompt to a sub and returns the answer), not general-purpose or Explore.";
+const RULE_CLAUDE = "- In Claude Code, the simplest way to use a sub is the Agent tool with subagent_type `subhub:relay`: it passes your prompt to a sub and returns the answer.";
 /** The block for one agent: Claude Code with the plugin installed (so the relay agent exists) also gets the relay line. */
 const ruleBlock = (a) => a === "claude" && claudePlugin() ? [...RULE_BLOCK.slice(0, 3), RULE_CLAUDE, ...RULE_BLOCK.slice(3)] : RULE_BLOCK;
 const nonEmpty = (f) => { try { return fs.readFileSync(f, "utf8").trim() !== ""; } catch { return false; } };
@@ -1909,22 +1908,23 @@ function engines() {
   }
   const drift = [], best = copies.reduce((a, b) => (newer(b.version, a.version) ? b : a), copies[0]);
   const fix = `run \`subhub install\` from the newest copy: node "${newer(best.version, installed) || !installed ? best.where : inst}" install`;
-  if (!installed) drift.push(`subhub isn't installed in ${BIN}, so agents can't run it (the Claude Code redirect hook stays off). Fix: ${fix}`);
+  if (!installed) drift.push(`subhub isn't installed in ${BIN}, so agents can't run it. Fix: ${fix}`);
   else for (const c of copies) if (c.version !== installed && real(c.where) !== real(inst))
     drift.push(`${c.plugin ? `Claude Code's SubHub plugin (${c.where})` : `This engine (${c.where})`} is ${c.version}, but \`subhub\` on PATH (${inst}) is ${installed}; the relay agent and the hook expect the same version (the hook stays off until they match). Fix: ${fix}`);
   return { running: VERSION, path: SELF, installed, copies, drift };
 }
 
 // ---------------------------------------------------------------- Claude Code redirect hook (plugin hooks/hooks.json: PreToolUse on Agent|Task)
+// Off unless the user turns it on ("hook": true): agents choose for themselves whether to use subs.
 // `subhub hook pretool` reads the hook JSON on stdin. When Claude is about to start a generic built-in sub-agent and a sub is
 // ready, it denies that call once with a pointer to the relay agent; the same call again (same session and prompt) goes ahead.
 // Anything else, or any error, prints nothing: the call goes ahead. Reads only registry.json, config.json and the VERSION line of
 // ~/.subhub/bin/subhub.mjs (a sub counts only if its stored health is working or unknown): no spawns, no network.
 const RELAY = "subhub:relay", HOOK_TYPES = ["general-purpose", "Explore", "claude", ""], HOOK_STATE = path.join(SH, "hook-denied.json");
-/** Whether the redirect hook is on (config "hook": false or SUBHUB_HOOK=0 turn it off) and the agent types it redirects ("hook_types"; "" = no type). */
+/** Whether the redirect hook is on (only with config "hook": true or SUBHUB_HOOK=1; the environment wins) and the agent types it redirects ("hook_types"; "" = no type). */
 function hookCfg(c = cfg()) {
   const e = process.env.SUBHUB_HOOK;
-  return { on: e !== undefined && e !== "" ? !/^(0|off|false|no)$/i.test(e) : c.hook !== false,
+  return { on: e !== undefined && e !== "" ? !/^(0|off|false|no)$/i.test(e) : c.hook === true,
     types: Array.isArray(c.hook_types) ? c.hook_types.filter((t) => typeof t === "string") : HOOK_TYPES };
 }
 const HOOK_REASON = "SubHub: hand this to one of the user's other AI subscriptions instead, to save this account's usage. "
@@ -1978,7 +1978,7 @@ switch (cmd) {
   case "signin": await cmdSignin(rest); break;
   case "remove": cmdRemove(rest[0]); break;
   case "on": case "off": await cmdOnOff(cmd === "on", rest[0]); break;
-  case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","hook":true})')); break;
+  case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","hook":false})')); break;
   case "ollama": await cmdOllama(rest); break;
   case "hook": cmdHook(rest); break;
   case "version": case "--version": console.log(`subhub ${VERSION}`); break;

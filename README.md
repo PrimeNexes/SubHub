@@ -15,7 +15,7 @@ You pay for several AI subscriptions: a second Claude account, a team and a pers
 - parallel side work
 - carrying on after a usage limit
 
-SubHub is a plugin with two skills (plus a relay agent and a redirect hook in Claude Code), for Claude Code, Codex and Antigravity, and for Cursor through its skills folder. It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
+SubHub is a plugin with two skills (plus a relay agent and an optional redirect hook in Claude Code), for Claude Code, Codex and Antigravity, and for Cursor through its skills folder. It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
 
 ## Install
 
@@ -43,7 +43,9 @@ Both need [Node.js](https://nodejs.org) 18 or newer. On Windows, `winget install
 
 ### Always-on rule
 
-A skill only loads when the agent decides a task matches it, so agents often fall back to their built-in sub-agents and spend the calling account's usage. To make subs the default, `subhub connect` (and so `subhub install`) adds a block of about seven lines to the agent's global, all-projects rules file. The block tells the agent to hand delegable work to a ready sub before starting a built-in sub-agent (running `subhub list` once per task), except for tiny tasks, work that needs the conversation's context, briefs that would contain secrets, or when it is itself a sub. If a sub fails, the agent tries one other sub once and then does the work itself; it never retries the same sub in a loop. In Claude Code with the plugin installed, the block has one more line pointing at the relay agent (below).
+**Agents decide for themselves when to use a sub.** Nothing forces them to: doing the work themselves or with their built-in sub-agents is always fine. If you ask for a sub, they use one.
+
+A skill only loads when the agent decides a task matches it, so an agent may not know the subs are there. `subhub connect` (and so `subhub install`) adds a short block to the agent's global, all-projects rules file. It says the subs exist, when one might help, and the few rules for using them: run `subhub list` once per task, put no secrets in a brief, and don't delegate when it is itself a sub. If a sub fails, the agent tries one other sub once and then does the work itself; it never retries the same sub in a loop. In Claude Code with the plugin installed, the block has one more line pointing at the relay agent (below).
 
 | Agent | File |
 |---|---|
@@ -58,13 +60,13 @@ The block sits between `<!-- subhub:start … -->` and `<!-- subhub:end -->`. Su
 - **Remove it:** `subhub disconnect <agent>` takes the block out and leaves the rest of the file as it was (a file SubHub created is deleted). Or delete the marked lines yourself.
 - `subhub status` shows which agents have the rule.
 
-### Claude Code: relay agent and redirect hook
+### Claude Code: relay agent and optional redirect hook
 
-Claude Code's built-in Agent tool is one native tool call, while a rule and a skill are several steps, so Claude Code tends to start its own sub-agents anyway. The plugin adds two things for Claude Code only:
+The plugin adds two things for Claude Code only:
 
-- **The `subhub:relay` agent** (`plugins/subhub/agents/relay.md`). Claude starts it with its Agent tool, in one call, like any sub-agent. It runs on Haiku with only the Bash tool, and only relays: it passes the prompt verbatim to a sub with `subhub ask --bg`, waits with `subhub job wait`, and returns the sub's answer, the changed-files note and the job id. To pick the sub, the prompt's first line is `use: <sub> [model]`; for a follow-up to an earlier relay job, `continue: <job id> [model]`. Without one, it picks the first ready sub that fits from `subhub list`. If the sub fails, stalls or is at its usage limit, it tries one other sub once, then returns a line starting `SUBHUB_RELAY_FAILED:` that tells Claude to do the work itself.
-- **A redirect hook** (`plugins/subhub/hooks/hooks.json`, `PreToolUse` on `Agent|Task`, which runs `node <plugin>/bin/subhub.mjs hook pretool`). When Claude is about to start a generic built-in sub-agent (`general-purpose`, `Explore`, the `claude` catch-all, or a call with no type) and a sub is ready, the hook blocks that call once and tells Claude to use `subhub:relay`. Repeating the same call (same session, same prompt) goes ahead, so it can never loop. It never touches custom or plugin agents, `Plan`, forks or the relay itself, does nothing inside a sub, when no sub is ready (on, signed in, working or not yet checked, and not the account Claude runs as), when the `subhub` on PATH is missing or a different version from the plugin (the relay would call commands it doesn't have), or on any error. It reads only `~/.subhub/registry.json`, `config.json` and the version line of `~/.subhub/bin/subhub.mjs`: no network, no CLI runs; it costs about 10 ms on top of Node's start-up.
-- **Turn the hook off:** `"hook": false` in `~/.subhub/config.json`, or `SUBHUB_HOOK=0` in Claude Code's environment. `"hook_types": [...]` changes which agent types it redirects. `subhub status` shows whether it's on.
+- **The `subhub:relay` agent** (`plugins/subhub/agents/relay.md`), the simplest way to use a sub. Claude starts it with its Agent tool, in one call, like any sub-agent. It runs on Haiku with only the Bash tool, and only relays: it passes the prompt verbatim to a sub with `subhub ask --bg`, waits with `subhub job wait`, and returns the sub's answer, the changed-files note and the job id. To pick the sub, the prompt's first line is `use: <sub> [model]`; for a follow-up to an earlier relay job, `continue: <job id> [model]`. Without one, it picks the first ready sub that fits from `subhub list`. If the sub fails, stalls or is at its usage limit, it tries one other sub once, then returns a line starting `SUBHUB_RELAY_FAILED:` that tells Claude to do the work itself.
+- **A redirect hook, off unless you turn it on** (`plugins/subhub/hooks/hooks.json`, `PreToolUse` on `Agent|Task`, which runs `node <plugin>/bin/subhub.mjs hook pretool`). It's for people who want Claude Code pushed towards subs. When it's on, Claude is about to start a generic built-in sub-agent (`general-purpose`, `Explore`, the `claude` catch-all, or a call with no type), and a sub is ready, the hook blocks that call once and tells Claude to use `subhub:relay`. Repeating the same call (same session, same prompt) goes ahead, so it can never loop. It never touches custom or plugin agents, `Plan`, forks or the relay itself, does nothing inside a sub, when no sub is ready (on, signed in, working or not yet checked, and not the account Claude runs as), when the `subhub` on PATH is missing or a different version from the plugin (the relay would call commands it doesn't have), or on any error. It reads only `~/.subhub/registry.json`, `config.json` and the version line of `~/.subhub/bin/subhub.mjs`: no network, no CLI runs; it costs about 10 ms on top of Node's start-up.
+- **Turn the hook on:** `"hook": true` in `~/.subhub/config.json`, or `SUBHUB_HOOK=1` in Claude Code's environment. `"hook_types": [...]` changes which agent types it redirects. `subhub status` shows whether it's on.
 
 Both load only when SubHub is installed through Claude Code's plugin manager (`subhub connect claude` tries that first). If that fails, `subhub connect claude` copies the plugin folder into `~/.claude/skills/subhub` instead; there Claude Code loads the skills only, **not the relay agent and not the hook**, and the always-on rule leaves out the relay line. Codex, Antigravity and Cursor keep the rule and the skill only.
 
@@ -167,7 +169,7 @@ SubHub tracks every account's limit windows (5-hour, weekly, per model group), h
 | Antigravity | `agy -p /quota --output-format json` (no turn, no tokens), per model group, after every run and on `subhub usage` |
 | Cursor, Ollama | not reported: treated as unknown, after subs with known headroom |
 
-`subhub usage [--json] [--refresh]` prints it; `subhub list` ends with a "Usage and plan" section, sorts subs by it, and tells the calling agent about its own account: near its limit, delegate everything; resetting soon with room left, use it now (the redirect hook then lets built-in sub-agents through). A window whose reset time has passed counts as unused. The macOS app shows it per sub.
+`subhub usage [--json] [--refresh]` prints it; `subhub list` ends with a "Usage and plan" section, sorts subs by it, and tells the calling agent about its own account: near its limit, or resetting soon with room left (the redirect hook, if it's on, then lets built-in sub-agents through). A window whose reset time has passed counts as unused. The macOS app shows it per sub.
 
 ## Which subs actually work
 
@@ -193,7 +195,7 @@ The messages SubHub recognises (usage limits, rate limits, credits, payment, sig
 
 ## Engine and plugin versions
 
-Agents load the plugin (skills, relay agent, hook) from their own plugin copy, while `subhub` on PATH is the engine `subhub install` copied to `~/.subhub/bin`. If they differ, for example after a plugin update without `subhub install`, `subhub status` warns and names the fix (`subhub install` from the newer copy), and the redirect hook stays off until they match, so Claude Code is never sent to a relay that can't work.
+Agents load the plugin (skills, relay agent, hook) from their own plugin copy, while `subhub` on PATH is the engine `subhub install` copied to `~/.subhub/bin`. If they differ, for example after a plugin update without `subhub install`, `subhub status` warns and names the fix (`subhub install` from the newer copy), and the redirect hook does nothing until they match, so Claude Code is never sent to a relay that can't work.
 
 ## Accounts
 
@@ -259,7 +261,7 @@ plugins/subhub/
   skills/subhub/SKILL.md          delegate to a sub (Agent Skills format)
   skills/subhub-config/SKILL.md   settings and setup
   agents/relay.md                 Claude Code: the subhub:relay agent
-  hooks/hooks.json                Claude Code: the redirect hook (subhub hook pretool)
+  hooks/hooks.json                Claude Code: the redirect hook, off by default (subhub hook pretool)
   bin/subhub.mjs                  the engine (Node.js 18+, built-in modules only)
   bin/subhub, bin/subhub.cmd      launchers for macOS/Linux and Windows
 test/safety.mjs                   fast checks for lost data and wrong accounts (seconds)

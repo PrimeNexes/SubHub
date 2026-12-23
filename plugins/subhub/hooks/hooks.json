@@ -1,5 +1,5 @@
 {
-  "description": "SubHub: sends a generic built-in sub-agent call (general-purpose, Explore) to the subhub:relay agent once, when one of the user's other AI subscriptions is ready. Off: \"hook\": false in ~/.subhub/config.json, or SUBHUB_HOOK=0.",
+  "description": "SubHub, off unless the user turns it on: sends a generic built-in sub-agent call (general-purpose, Explore) to the subhub:relay agent once, when one of the user's other AI subscriptions is ready. On: \"hook\": true in ~/.subhub/config.json, or SUBHUB_HOOK=1.",
   "hooks": {
     "PreToolUse": [
       {
