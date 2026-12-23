@@ -1,23 +1,25 @@
 # SubHub (alpha)
 
-Use your other AI subscriptions as sub-agents, from any AI agent on your computer.
+SubHub gives any AI agent on your computer sub-agents that run on your other AI subscriptions. Your agent starts one when it, or you, want to; the rest of the time SubHub does nothing.
 
-> **Alpha.** SubHub is early and changes often. Commands, settings and file locations may change between versions without a migration.
+> **Alpha.** SubHub is early and changes often. Commands, settings and file locations may change between versions.
 > - It's developed and used on macOS. Linux and Windows are covered only by an automated test against stand-in CLIs.
-> - The installer changes each agent's settings and global rules file (it backs each one up first, and `subhub disconnect all` undoes it).
+> - Only Claude Code and Codex have been tried with the real program. See [Connect an agent](#connect-an-agent).
 > - Subs run with full access and no approval prompts.
 >
 > Try it on a machine and accounts you can afford to have go wrong, and please [report problems](https://github.com/PrimeNexes/SubHub/issues).
 
-You pay for several AI subscriptions: a second Claude account, a team and a personal organization on one email, Codex, Cursor, Antigravity (Gemini), a local Ollama. SubHub lets whichever agent you're working in hand a task to any of the others. Uses include:
+You pay for several AI subscriptions: a second Claude account, a team and a personal organization on one email, Codex, Cursor, Antigravity (Gemini), a local Ollama. SubHub calls each of them a **sub**. The agent you're working in can hand any of them a task:
 - a second opinion from another model family
 - a 900-page PDF for a 1M-token model
 - parallel side work
 - carrying on after a usage limit
 
-SubHub is a plugin with two skills (plus a relay agent and an optional redirect hook in Claude Code), for Claude Code, Codex and Antigravity, and for Cursor through its skills folder. It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
+It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
 
 ## Install
+
+You need [Node.js](https://nodejs.org) 18 or newer (on Windows: `winget install OpenJS.NodeJS.LTS`).
 
 **macOS and Linux:**
 
@@ -31,91 +33,138 @@ curl -fsSL https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.sh |
 irm https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.ps1 | iex
 ```
 
-Both need [Node.js](https://nodejs.org) 18 or newer. On Windows, `winget install OpenJS.NodeJS.LTS` installs it.
+This puts `subhub` on your PATH and finds the AI accounts you're signed in to. **It connects no agent by itself.** It lists the ones it found, and you pick:
 
-`subhub install` does six things:
-- puts `subhub` in `~/.local/bin`, and a copy of the plugin in `~/.subhub/plugin` for connecting agents later
-- finds every AI account you're signed in to
-- installs the plugin into each agent that's installed
-- adds one permission rule per agent, so the agent can run `subhub` without asking
-- adds a short always-on rule to each agent's global rules file (see below), and prints which file it wrote
-- checks which subs actually work (see [Which subs actually work](#which-subs-actually-work)): this sends one tiny test prompt to each sub that has no free check, so it uses a little of their usage. `subhub install --no-check` (or `SUBHUB_NO_CHECK=1`) skips it
+```sh
+subhub connect claude codex
+```
 
-### Always-on rule
+To do both in one go, name the agents (or `all`) in `SUBHUB_CONNECT`:
 
-**Agents decide for themselves when to use a sub.** Nothing forces them to: doing the work themselves or with their built-in sub-agents is always fine. If you ask for a sub, they use one.
+```sh
+curl -fsSL https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.sh | SUBHUB_CONNECT=claude,codex sh
+```
 
-A skill only loads when the agent decides a task matches it, so an agent may not know the subs are there. `subhub connect` (and so `subhub install`) adds a short block to the agent's global, all-projects rules file. It says the subs exist, when one might help, and the few rules for using them: run `subhub list` once per task, put no secrets in a brief, and don't delegate when it is itself a sub. If a sub fails, the agent tries one other sub once and then does the work itself; it never retries the same sub in a loop. In Claude Code with the plugin installed, the block has one more line pointing at the relay agent (below).
+```powershell
+$env:SUBHUB_CONNECT = 'claude,codex'; irm https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.ps1 | iex
+```
 
-| Agent | File |
-|---|---|
-| Claude Code | `~/.claude/CLAUDE.md` |
-| Codex | `AGENTS.md` in `CODEX_HOME` (default `~/.codex`); `AGENTS.override.md` there instead if you have a non-empty one, since Codex then reads only that |
-| Antigravity | `~/.gemini/config/AGENTS.md` (not `~/.gemini/GEMINI.md`, which Gemini CLI also reads) |
-| Cursor | none: Cursor's User Rules live in its settings, not in a file the CLI reads, so Cursor gets the skill only |
+To update SubHub, run the installer again. It also updates the agents you connected.
 
-The block sits between `<!-- subhub:start … -->` and `<!-- subhub:end -->`. SubHub never touches anything outside those lines; connecting again refreshes the block in place. The first time it changes an existing file, SubHub saves a copy as `<file>.subhub-backup`.
+## Connect an agent
 
-- **Skip it:** `subhub connect <agent> --no-rules`, `subhub install --no-rules`, or `SUBHUB_NO_RULES=1` for the one-line installers (`curl -fsSL …/install.sh | SUBHUB_NO_RULES=1 sh`, or `$env:SUBHUB_NO_RULES=1` before `irm … | iex`).
-- **Remove it:** `subhub disconnect <agent>` takes the block out and leaves the rest of the file as it was (a file SubHub created is deleted). Or delete the marked lines yourself.
-- `subhub status` shows which agents have the rule.
+`subhub connect <id…>` writes one sub-agent, called `subhub`, in that agent's own format and folder. The agent lists it next to its built-in sub-agents. `subhub connect all` connects every agent found on this computer. Start a new session to see the change (restart Codex).
 
-### Claude Code: relay agent and optional redirect hook
+| Agent | Id | File | Runs `subhub` without asking? |
+|---|---|---|---|
+| Claude Code | `claude` | `~/.claude/agents/subhub.md` | Yes, entries in `~/.claude/settings.json` |
+| Codex | `codex` | `~/.codex/agents/subhub.toml` | Yes, `~/.codex/rules/subhub.rules` |
+| Cursor | `cursor` | `~/.cursor/agents/subhub.md` | Yes, entries in `~/.cursor/cli-config.json` |
+| Antigravity | `gemini` | `~/.gemini/config/agents/subhub.md` | Yes, entries in `~/.gemini/antigravity-cli/settings.json` |
+| OpenCode | `opencode` | `~/.config/opencode/agents/subhub.md` | Yes, set in the same file |
+| GitHub Copilot (CLI and VS Code) | `copilot` | `~/.copilot/agents/subhub.agent.md` | CLI: if you start it with a flag |
+| Gemini CLI | `gemini-cli` | `~/.gemini/agents/subhub.md` | Yes, `~/.gemini/policies/subhub.toml` |
+| Grok Build | `grok` | `~/.grok/agents/subhub.md` | If you add a line |
+| Factory Droid | `droid` | `~/.factory/droids/subhub.md` | If you add a rule. Until then Droid refuses its commands |
+| Qwen Code | `qwen` | `~/.qwen/agents/subhub.md` | Yes, entries in `~/.qwen/settings.json` |
+| Kiro | `kiro` | `~/.kiro/agents/subhub.json` | If you add two rules |
+| Kimi Code | `kimi` | `~/.kimi-code/agents/subhub.md` | No, it asks the first time |
+| Goose | `goose` | `~/.goose/agents/subhub.md` | Up to Goose's own settings |
+| Kilo Code | `kilo` | `~/.config/kilo/agents/subhub.md` | Yes, set in the same file |
+| Devin | `devin` | `~/.config/devin/agents/subhub.md` | If you add a line |
+| Auggie | `auggie` | `~/.augment/agents/subhub.md` | If you add a rule |
+| Junie | `junie` | `~/.junie/agents/subhub.md` | If you add a rule |
+| Cline | `cline` | `~/.cline/agents/subhub.yaml` | Up to Cline's own settings |
+| Amp, Crush, Pi, Warp, Zed | `shared` | `~/.agents/skills/subhub/SKILL.md` (a skill: these take no sub-agents from you) | Up to each agent's own settings |
 
-The plugin adds two things for Claude Code only:
+- **"Yes"** means `connect` adds the entry. It covers `subhub list`, `ask` and `job` (in Codex also `models` and `usage`). Cursor's setting can't be narrowed, so it allows every `subhub` command. For Cursor and Antigravity it goes in the settings of their command-line tools, so their apps may still ask. `subhub connect <id> --ask` leaves the entry out, so the agent asks you each time.
+- **"If you add"** means SubHub won't edit that setting. `connect` prints the exact line to add.
+- `subhub connect <id> --show` prints everything it would write, and writes nothing.
+- Claude Code, Codex, Cursor and Antigravity also get two skills: `subhub` (using subs) and `subhub-config` (setup). The `cursor-agent` command doesn't read personal sub-agents, so there the `subhub` skill does the job.
+- If you moved an agent's folder with its own variable, such as `CODEX_HOME` or `XDG_CONFIG_HOME`, SubHub follows it; the Mac app reads those variables from your zsh or bash profile. Claude Code's files always go in `~/.claude`. On Windows, Devin's folder is `%APPDATA%\devin`.
 
-- **The `subhub:relay` agent** (`plugins/subhub/agents/relay.md`), the simplest way to use a sub. Claude starts it with its Agent tool, in one call, like any sub-agent. It runs on Haiku with only the Bash tool, and only relays: it passes the prompt verbatim to a sub with `subhub ask --bg`, waits with `subhub job wait`, and returns the sub's answer, the changed-files note and the job id. To pick the sub, the prompt's first line is `use: <sub> [model]`; for a follow-up to an earlier relay job, `continue: <job id> [model]`. Without one, it picks the first ready sub that fits from `subhub list`. If the sub fails, stalls or is at its usage limit, it tries one other sub once, then returns a line starting `SUBHUB_RELAY_FAILED:` that tells Claude to do the work itself.
-- **A redirect hook, off unless you turn it on** (`plugins/subhub/hooks/hooks.json`, `PreToolUse` on `Agent|Task`, which runs `node <plugin>/bin/subhub.mjs hook pretool`). It's for people who want Claude Code pushed towards subs. When it's on, Claude is about to start a generic built-in sub-agent (`general-purpose`, `Explore`, the `claude` catch-all, or a call with no type), and a sub is ready, the hook blocks that call once and tells Claude to use `subhub:relay`. Repeating the same call (same session, same prompt) goes ahead, so it can never loop. It never touches custom or plugin agents, `Plan`, forks or the relay itself, does nothing inside a sub, when no sub is ready (on, signed in, working or not yet checked, and not the account Claude runs as), when the `subhub` on PATH is missing or a different version from the plugin (the relay would call commands it doesn't have), or on any error. It reads only `~/.subhub/registry.json`, `config.json` and the version line of `~/.subhub/bin/subhub.mjs`: no network, no CLI runs; it costs about 10 ms on top of Node's start-up.
-- **Turn the hook on:** `"hook": true` in `~/.subhub/config.json`, or `SUBHUB_HOOK=1` in Claude Code's environment. `"hook_types": [...]` changes which agent types it redirects. `subhub status` shows whether it's on.
+**What has been tested.** Only Claude Code and Codex have been tried with the real program. The other formats follow each vendor's documentation as of December 2026 and are untested there. Sessions that run in a vendor's cloud can't use SubHub with any agent, because SubHub and your sign-ins are on this computer.
 
-Both load only when SubHub is installed through Claude Code's plugin manager (`subhub connect claude` tries that first). If that fails, `subhub connect claude` copies the plugin folder into `~/.claude/skills/subhub` instead; there Claude Code loads the skills only, **not the relay agent and not the hook**, and the always-on rule leaves out the relay line. Codex, Antigravity and Cursor keep the rule and the skill only.
+### What it never does
 
-Or install the plugin through each agent's own plugin manager:
+- It adds no hooks and no always-on rules, and writes nothing in `CLAUDE.md` or `AGENTS.md`.
+- It doesn't touch your status line, unless you turn on [usage tracking](#usage-resets-and-planning).
+- It never overwrites or deletes a sub-agent, skill or rules file it didn't write. Its own carry a "Written by SubHub" line. If you already have a sub-agent called `subhub`, it stays, and `connect` tells you.
+- Updates don't undo your edits to its files. Connecting that agent again restores the standard version and keeps yours as `<file>.subhub-backup` (then `-2`, `-3`…).
+- The first time it changes one of your settings files, it saves a copy as `<file>.subhub-backup`.
 
-| Agent | Install |
-|---|---|
-| Claude Code | `/plugin marketplace add PrimeNexes/SubHub` then `/plugin install subhub@subhub` |
-| Codex | `codex plugin marketplace add https://github.com/PrimeNexes/SubHub` then `codex plugin add subhub@subhub` |
-| Antigravity | clone the repo, then `agy plugin install SubHub/plugins/subhub` |
-| Cursor | copy `plugins/subhub/skills/subhub` to `~/.cursor/skills/` |
-| Any agent | `npx skills add PrimeNexes/SubHub` (the [Agent Skills](https://agentskills.io) standard) |
+### Disconnect and uninstall
 
-Then run `node <plugin folder>/bin/subhub.mjs install` once. It adds the permission rules and finds your accounts.
+```sh
+subhub disconnect claude     # or several, or all
+subhub uninstall
+```
 
-**macOS app (optional):** `SubHub.app` is a window onto the same `subhub` engine: on/off switches for subs and agents, each sub's health (at its limit, out of credits, failing, and why), sign-ins (they open in Terminal) and a "Test Which Subs Work" button. It follows changes made from the command line within a few seconds. It carries a copy of the plugin for first-time install, and never installs an older copy over a newer one. Build it with `xcodebuild -project SubHub.xcodeproj -scheme SubHub -configuration Release -derivedDataPath build clean build`.
+`uninstall` takes SubHub out of every agent and off your PATH. `~/.subhub` stays, because it holds your settings, job history and the accounts you signed in through SubHub. Delete that folder to remove them too.
+
+### Other ways to get it
+
+- **As a Claude Code plugin:** `/plugin marketplace add PrimeNexes/SubHub`, then `/plugin install subhub@subhub`. The sub-agent is then called `subhub:subhub`, and the two skills come with it. You still need the installer above for the `subhub` command. Then run `subhub connect claude`: it sees the plugin, writes no files of its own and adds only the permission entries. Keep both at the same version: `subhub status` warns you when they differ. The next `subhub install` or `connect claude` replaces an older plugin with the files; a newer one stays.
+- **Only the skills, for any agent that reads [Agent Skills](https://agentskills.io):** `npx skills add PrimeNexes/SubHub`. You need the installer here too. SubHub counts these copies as yours, so it won't update or remove them.
+
+### Upgrading from 0.10 and older
+
+Older versions pushed agents towards subs. Run the installer again and it removes:
+- the always-on rule in `CLAUDE.md` and in Codex's and Antigravity's `AGENTS.md` (the rest of each file stays as it was)
+- the redirect hook and its settings
+- the status line step, unless you had set `"statusline": true`
+- the broad permission rules, such as `Bash(subhub *)`
+- the old plugin in Claude Code, Codex and Antigravity, and the skill folders it copied (your own files in them stay)
+
+Agents that were connected stay connected, with the new files. If SubHub can't remove an old plugin, it tells you to do it in that agent.
 
 ## Use it
 
-Ask any connected agent in plain words:
+Ask any connected agent in plain words, or let it decide:
 
-> Have my other Claude account review this diff.
-> Use gemini-1 to summarise docs/spec.pdf.
-> Ask Codex for a second opinion on the race in worker.go, report only.
+- "Have my other Claude account review this diff."
+- "Use gemini-1 to summarise docs/spec.pdf."
+- "Ask Codex for a second opinion on the race in worker.go, report only."
 
-The agent runs `subhub list`, picks a sub and a model, and calls:
+**The sub-agent** only relays. It passes the task on word for word, waits, and returns the sub's answer, the list of changed files and a job id. The relay itself uses a little of your own agent's usage; in Claude Code it runs on Haiku with only the Bash tool. The first line of its task can say where to send it:
+
+| First line | What happens |
+|---|---|
+| `use: <sub> [model]` | runs on that sub |
+| `continue: <job id>` | a follow-up in the same conversation |
+| anything else | `auto`: SubHub picks a sub |
+
+`auto` takes the first ready sub, by your order and then by free usage. It prefers one with room for another job. It never picks the account you're working on, or an Ollama model that can't use tools. When none is ready, it fails with exit 7. If the sub it picked turns out to be at its limit, out of credits or signed out, the sub-agent tries `auto` once more. If no sub finished the task, it answers `SUBHUB_FAILED` with the reason and any files that were changed. Your agent then does the task another way, or continues the job if it only ran out of time.
+
+Goose and Cline give a sub-agent only a few minutes. There, a longer job goes on in the background, and the answer names the command that collects it.
+
+**The command** does the same directly, for you, for scripts, or for an agent that wants more control:
 
 ```sh
-subhub ask <sub> <model|default> <<'SUBHUB_BRIEF_END'
+subhub list                          # ready subs, what each is for, free usage, models
+subhub ask <sub|auto> <model|default> <<'SUBHUB_BRIEF_END'
 <self-contained brief>
 SUBHUB_BRIEF_END
 ```
 
+`--in <folder>` runs the sub in another folder. `--brief-file <file>` reads the brief from a file.
+
 ## Jobs, progress and follow-ups
 
-Every `subhub ask` is a job with a short id, kept in `~/.subhub/jobs/<id>/` for 7 days: its metadata (sub, model, folder, times, state, exit code, the sub CLI's session id), the brief, a progress log, raw output and the final answer. A foreground ask still prints only the answer; one stderr line names the job.
+Every `subhub ask` is a job with a short id, kept in `~/.subhub/jobs/<id>/` for 7 days: its metadata, the brief, a progress log, raw output and the answer. A foreground ask prints only the answer; one stderr line names the job.
 
 | Command | Does |
 |---|---|
 | `subhub ask --bg gemini-1 default <<'SUBHUB_BRIEF_END'` … | starts the job in the background and prints its id at once |
 | `subhub job wait 3f9a2c 600` | waits up to 600 seconds, then prints the answer (or the status, exit 14, if it's still running) |
-| `subhub job 3f9a2c` | state, elapsed time, time since the last activity, the last progress lines, whether it can be continued |
+| `subhub job 3f9a2c` | state, elapsed time, last activity, last progress lines, whether it can be continued |
 | `subhub job tail 3f9a2c 40` | the last 40 progress lines |
 | `subhub job result 3f9a2c` | the answer and the files that changed |
 | `subhub job stop 3f9a2c` | stops it and everything it started |
 | `subhub jobs` | running and recent jobs (`--json` for scripts) |
-| `subhub ask --continue 3f9a2c "Now add tests"` | a follow-up in the same conversation: same sub, account and folder (`--model` to switch model, `--bg` works too) |
+| `subhub ask --continue 3f9a2c "Now add tests"` | a follow-up in the same conversation: same sub, account and folder (`--model` switches model, `--bg` works too) |
 
-**Progress.** SubHub runs each CLI in its documented streaming mode and turns the events into short timestamped lines (commands, file edits, what the agent says, errors):
+**Progress.** SubHub runs each CLI in its documented streaming mode and turns the events into short timestamped lines:
 
 | Sub | Stream | Continue |
 |---|---|---|
@@ -125,77 +174,9 @@ Every `subhub ask` is a job with a short id, kept in `~/.subhub/jobs/<id>/` for 
 | Antigravity | `agy -p --output-format stream-json` | `--conversation <conversation_id>` |
 | Ollama | SubHub's own agent loop logs each step and tool call | the conversation saved in the job folder |
 
-SubHub checks each CLI's `--help` for these flags; a CLI without them, or a stream it can't read, runs in plain mode as before (stdout is the answer, stderr lines are the progress). A job can be continued after it finishes, times out, stalls or is stopped, as long as a session id was captured; otherwise `--continue` fails with exit 11 instead of starting fresh. A job whose runner died (reboot, kill) shows as interrupted.
+SubHub checks each CLI's `--help` for these flags. A CLI without them runs in plain mode: stdout is the answer, stderr lines are the progress. `SUBHUB_PLAIN=1` turns streaming off. A job can be continued after it finishes, times out, stalls or is stopped, as long as a session id was captured; otherwise `--continue` fails with exit 11 instead of starting fresh. A job whose runner died (reboot, kill) shows as interrupted.
 
-**Stalls.** Every brief tells the sub to run commands in the foreground and never leave background tasks running, because nobody collects them in a headless run (Claude subs also run with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`). If a sub shows no activity for 15 minutes (`SUBHUB_IDLE` seconds, `0` turns it off), SubHub stops it as stalled (exit 12); a line that only repeats, like `waiting for 1 background task(s) to finish`, doesn't count as activity. 15 minutes is longer than one long command: Claude Code's Bash tool stops a command at 10 minutes. `SUBHUB_PLAIN=1` turns streaming off.
-
-## More than one Antigravity account
-
-`agy` keeps one sign-in per computer, in the system keyring. To add a second Google account (for example one whose plan includes models the first doesn't), run in a terminal:
-
-```sh
-subhub signin gemini --new
-```
-
-The new sub (gemini-2, …) gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` with an SSH session in its environment, which makes agy keep that account's sign-in in a file in the folder instead of the keyring (as T3 Code does). After the sign-in SubHub checks that the keyring entry of the first account is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Each account's models come from `agy acp` (no prompt sent), its usage from `/quota`, and its runs, follow-ups and checks all use its own folder.
-
-## More than one Codex account
-
-In the macOS app, choose **+ → Codex Account…**. In a terminal, run `subhub signin codex --new`. Pick the ChatGPT account or workspace in the browser. SubHub skips duplicates.
-
-Each new account gets its own `CODEX_HOME` under `~/.subhub/accounts/codex-N`. SubHub runs `codex login` there and leaves your default `~/.codex` sign-in and settings alone. The new folder starts with a separate configuration and uses [file-based credential storage](https://developers.openai.com/codex/auth/#credential-storage). Keep its `auth.json` private.
-
-## Updating the agent CLIs and model lists
-
-`subhub update` updates every agent CLI SubHub drives with that CLI's own update command (`claude update`, `codex update`, `agy update`, `cursor-agent update`, each found in its `--help`), shows old → new versions, then re-reads the model lists (Cursor, Antigravity, Ollama) and names new or removed models. Claude's aliases (`opus`, `sonnet`…) always run the newest model; `subhub models` shows what each one last ran as.
-
-```sh
-subhub update                 # all of them
-subhub update claude agy      # some
-subhub update --dry-run       # what would run, and current versions
-```
-
-It skips a CLI while one of its subs has a job running (an update could stop it); `--force` updates anyway. If an update fails because the CLI came from a package manager, it prints the right command (`brew upgrade …`, `npm install -g …@latest`). Ollama updates itself. `subhub update` never runs on its own. SubHub itself updates with its installer.
-
-## Usage, resets and planning
-
-SubHub tracks every account's limit windows (5-hour, weekly, per model group), how much of each is used and when it resets, so agents can plan: how many jobs to run at once on each account, which sub's unused headroom expires soonest, and whether to save or spend the caller's own account. It never sends a prompt for this.
-
-| Sub type | Where usage comes from |
-|---|---|
-| Claude Code (subs) | the `rate_limit_event` in every `subhub ask` run (5h, 7d and per-model weekly windows). SubHub also learns how much of the 5h window one job uses, to size parallel work |
-| Claude Code (your own session's account) | Claude Code's status line input (`rate_limits`, Pro and Max). `subhub connect claude` puts a small tap in front of your status line: it records the numbers, then runs your own status line command unchanged. `--no-statusline` or `"statusline": false` skips it; disconnect restores your status line |
-| Codex | `codex app-server` `account/rateLimits/read`, and `rate_limits` in `codex exec --json` runs |
-| Antigravity | `agy -p /quota --output-format json` (no turn, no tokens), per model group, after every run and on `subhub usage` |
-| Cursor, Ollama | not reported: treated as unknown, after subs with known headroom |
-
-`subhub usage [--json] [--refresh]` prints it; `subhub list` ends with a "Usage and plan" section, sorts subs by it, and tells the calling agent about its own account: near its limit, or resetting soon with room left (the redirect hook, if it's on, then lets built-in sub-agents through). A window whose reset time has passed counts as unused. The macOS app shows it per sub.
-
-## Which subs actually work
-
-Signed in isn't the same as working: a plan can be out of credits, an account at its usage limit until some time, a subscription lapsed, or a CLI signed in but refused in headless runs (Cursor's `status` can say "Logged in" while a run says "Authentication required"). SubHub keeps a health record with each sub: **working**, **at its usage limit** (with the reset time when the CLI names one), **out of credits or no plan**, **not authorised for headless runs**, **failing** (with the CLI's last error line), or **unknown** (not checked yet).
-
-- **Learned for free from every real `subhub ask`.** A normal answer marks the sub working; a limit, credits or sign-in error marks it so, with the reset time. This is the main source in daily use.
-- **`subhub list`** puts only working and unknown subs in the ready table; the rest go under "Not ready" with the reason, for example `claude-2 (at its usage limit until 21:40: You've hit your limit · resets 9:40pm)`. Once a reset time passes the sub counts as unknown again and is simply tried; an unrecognised failure is retried after 30 minutes, and a limit with no reset time after an hour.
-- **`subhub ask`** to a sub known to be at its limit (reset still ahead) or out of credits fails at once with **exit 9** and the reason, without starting the CLI. `subhub ask --force …` tries anyway.
-- **`subhub status`** (and `--json`) shows each sub's health and when it was last seen. The redirect hook and the relay agent skip subs that aren't working.
-- **`subhub check [sub…] [--json]`** re-tests every sub (or the named ones) in parallel and prints sub, account, result, reset time and reason. It runs free checks first and a test prompt only where those can't prove the sub works. It never tests the account you're running as ("this is you, not checked"), never starts Ollama, and never downloads a model.
-
-| Sub | Free checks (no prompt, no usage) | Test prompt still needed? |
-|---|---|---|
-| Claude Code | `claude auth status` (signed in, plan) | yes: Claude Code has no non-interactive usage command (`/usage` is interactive). `claude -p … --model haiku` |
-| Codex | `codex login status`; `codex app-server` → `account/read` and `account/rateLimits/read` (each window's % used and reset time) | only if the app server gives no rate limits |
-| Cursor | `cursor-agent status`, `--list-models` | yes: no usage command, and `status` can say logged in while headless runs are refused. Model `auto` |
-| Antigravity | `agy models` | yes: quota is only in the interactive `/usage`. The cheapest Flash model from `agy models` |
-| Ollama | `/api/tags`, `/api/show` (running, models); `https://ollama.com/api/balance` for cloud credits when `OLLAMA_API_KEY` is set | no for local models (they're free); only for cloud-only setups without `OLLAMA_API_KEY` |
-
-**What a check costs.** SubHub never spends your usage on its own. A test prompt is one tiny headless prompt per sub ("Reply with exactly one word: PONG") on that sub's cheapest model, in an empty temporary folder, with a 75-second limit, through the same path as a normal ask (same account, pins and flags). Only `subhub check`, `subhub list --refresh` and `subhub install` (`--no-check` skips it) send one. Plain `list`, `status`, the hook and `ask` never do.
-
-The messages SubHub recognises (usage limits, rate limits, credits, payment, sign-in, for each CLI) are one table in `subhub.mjs` (`HEALTH_PATTERNS`), easy to extend; anything unrecognised counts as failing.
-
-## Engine and plugin versions
-
-Agents load the plugin (skills, relay agent, hook) from their own plugin copy, while `subhub` on PATH is the engine `subhub install` copied to `~/.subhub/bin`. If they differ, for example after a plugin update without `subhub install`, `subhub status` warns and names the fix (`subhub install` from the newer copy), and the redirect hook does nothing until they match, so Claude Code is never sent to a relay that can't work.
+**Stalls.** Every brief tells the sub to run commands in the foreground, because nobody collects background tasks in a headless run. If a sub shows no activity for 15 minutes (`SUBHUB_IDLE` seconds, `0` turns it off), SubHub stops it as stalled (exit 12). A line that only repeats doesn't count as activity. 15 minutes is longer than one long command: Claude Code's Bash tool stops a command at 10 minutes.
 
 ## Accounts
 
@@ -206,23 +187,109 @@ Agents load the plugin (skills, relay agent, hook) from their own plugin copy, w
 | Claude Code | The default sign-in; every `~/.claude-*` folder; `~/.subhub/accounts/claude-*`; any `CLAUDE_CONFIG_DIR` in your shell profile. One email with personal and team organizations becomes two subs. |
 | Codex | `~/.codex`, `~/.subhub/accounts/codex-*` and any `CODEX_HOME` in your shell profile |
 | Cursor | Its signed-in account |
-| Antigravity | Its signed-in Google account |
-| Ollama | Local models, while Ollama is running |
+| Antigravity | Its signed-in Google account and `~/.subhub/accounts/gemini-*` |
+| Ollama | Its models, while Ollama is running |
 
-To add another Claude account or organization: `subhub signin claude --new --email you@company.com`, then pick the organization in the browser.
+To sign an account in again: `subhub signin <sub>`. To add one, run one of these in a terminal (they open a sign-in):
+
+```sh
+subhub signin claude --new --email you@company.com   # then pick the organization in the browser
+subhub signin codex --new
+subhub signin gemini --new
+```
+
+**More than one Codex account.** Pick the ChatGPT account or workspace in the browser. SubHub skips duplicates. Each new account gets its own `CODEX_HOME` in `~/.subhub/accounts/codex-N`, with a separate configuration and [file-based credential storage](https://developers.openai.com/codex/auth/#credential-storage). Your default `~/.codex` sign-in and settings aren't touched. Keep the new folder's `auth.json` private.
+
+**More than one Antigravity account.** `agy` keeps one sign-in per computer, in the system keyring. A second Google account gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` and makes agy keep that sign-in in a file there instead of the keyring. After the sign-in it checks that the first account's keyring entry is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Models, usage, runs and follow-ups of each account all use its own folder.
+
+## Settings
+
+```sh
+subhub set <sub> use_for "<one sentence>"   # what agents should use it for
+subhub set <sub> model <id>                 # what "default" means (subhub models <sub> lists them)
+subhub set <sub> notes "<text>"             # added to every brief for this sub
+subhub set notes "<text>"                   # added to every brief for every sub, such as an answer style
+subhub set order <sub> <sub>                # which to try first (nothing: by free usage)
+subhub on <sub>
+subhub off <sub>
+subhub remove <sub>                         # forget it; its sign-in stays
+```
+
+Leave out the text to clear a setting. Settings are in `~/.subhub/config.json` (`subhub config` prints it). You can also ask Claude Code, Codex, Cursor or Antigravity to change them, with the `subhub-config` skill.
+
+Off means off: `subhub ask` refuses an off sub (even with `--force` or `--continue`), `subhub list` tells agents not to use it, `auto` and `subhub check` skip it, and its running jobs are stopped. A stopped job can be continued once the sub is on again.
+
+## macOS app (optional)
+
+`SubHub.app` is a window onto the same engine. Its first page shows your agents, your accounts and the connections between them, with a switch for each. Every agent has a page with what it may do without asking and exactly which files SubHub wrote. Every account has a page with its limits, sign-in, order, model and what it's for. Activity shows each task with its progress or answer. Build it with Xcode, for macOS 14 or newer:
+
+```sh
+xcodebuild -project SubHub.xcodeproj -scheme SubHub -configuration Release -derivedDataPath build clean build
+```
+
+## Usage, resets and planning
+
+SubHub tracks each account's limit windows (5-hour, weekly, per model group): how much is used and when it resets. Agents can use this to plan how many jobs to run at once, and which sub's free usage expires soonest. It never sends a prompt for this.
+
+| Sub | Where usage comes from |
+|---|---|
+| Claude Code | the `rate_limit_event` in every `subhub ask` run. SubHub also learns how much of the 5-hour window one job uses |
+| Claude Code (the account you work on) | only with `subhub tracking on`, see below |
+| Codex | `codex app-server` `account/rateLimits/read`, and `rate_limits` in `codex exec --json` runs |
+| Antigravity | `agy -p /quota --output-format json` (no tokens), per model group |
+| Cursor, Ollama | not reported: ranked after subs with known usage |
+
+`subhub usage [--json] [--refresh]` prints it. `subhub list` sorts subs by it (after your own order), shows free slots, and tells the calling agent when its own account is near a limit or about to reset with room left.
+
+**Tracking** is off by default. `subhub tracking on` adds a step to Claude Code's status line that records the limits of the account you work on (Pro and Max), then runs your own status line command unchanged. `subhub tracking off` takes it out.
+
+## Which subs actually work
+
+Signed in isn't the same as working. SubHub keeps a health record for each sub: **working**, **at its usage limit** (with the reset time when the CLI names one), **out of credits or no plan**, **not authorised for headless runs**, **failing** (with the CLI's last error line), or **unknown** (not checked yet).
+
+- **Every real `subhub ask` updates it, for free.** This is the main source in daily use.
+- **`subhub list`** shows only working and unknown subs as ready. The rest go under "Not ready" with the reason. After its reset time a sub counts as unknown and is tried again; an unrecognised failure is retried after 30 minutes, and a limit with no reset time after an hour.
+- **`subhub ask`** to a sub that is out of credits, or at its limit with the reset still ahead, fails at once with **exit 9** and the reason. `--force` tries anyway.
+- **`subhub check [sub…] [--json]`** tests all subs, or the named ones, now. Free checks come first, and a test prompt only where those can't prove the sub works. It never tests the account you're running as.
+
+| Sub | Free checks (no prompt, no usage) | Test prompt still needed? |
+|---|---|---|
+| Claude Code | `claude auth status` | yes, on `haiku` |
+| Codex | `codex login status`, then `account/read` and `account/rateLimits/read` from `codex app-server` | only if it gives no rate limits |
+| Cursor | `cursor-agent status`, `--list-models` | yes, on `auto`: `status` can say logged in while headless runs are refused |
+| Antigravity | `agy models`, `/quota` | yes, on the cheapest Flash model, unless `/quota` shows a used-up limit |
+| Ollama | `/api/tags`, `/api/show`; `https://ollama.com/api/balance` for cloud credits when `OLLAMA_API_KEY` is set | only for cloud-only setups without `OLLAMA_API_KEY` |
+
+**What a check costs.** A test prompt is one tiny prompt ("Reply with exactly one word: PONG") on the sub's cheapest model, in an empty temporary folder, with a 75-second limit. Only `subhub check`, `subhub list --refresh` and `subhub install --check` send one.
+
+The messages SubHub recognises are one table in `subhub.mjs` (`HEALTH_PATTERNS`), easy to extend. Anything else counts as failing.
+
+## Updating the agent CLIs and model lists
+
+`subhub update` runs each CLI's own update command (`claude update`, `codex update`, `agy update`, `cursor-agent update`), shows old and new versions, then re-reads the model lists and names new or removed models.
+
+```sh
+subhub update                 # all of them
+subhub update claude agy      # some
+subhub update --dry-run       # what would run, and current versions
+```
+
+It skips a CLI while one of its subs has a job running; `--force` updates anyway. If an update fails because the CLI came from a package manager, it prints the right command (`brew upgrade …`, `npm install -g …@latest`). Ollama updates itself. `subhub update` never runs on its own.
+
+Claude's aliases (`opus`, `sonnet`…) always run the newest model; `subhub models <sub>` shows what each one last ran as.
 
 ## What keeps it safe
 
 - **Each sub stays the account it was first signed in as.** If its sign-in changes, for example after a `/login` somewhere else, it stops (exit 10) until you sign it in again.
-- **An agent never gets its own account as a sub** (exit 6).
+- **An agent never gets its own account as a sub** (exit 6). SubHub recognises this from Claude Code, Codex, Cursor and Antigravity.
 - **Subs use their own sign-in, never the caller's.** SubHub drops the caller's session and token variables before starting a sub.
-- **Subs run with full access, in the folder you call from.** The calling agent says in the brief what each sub may change. After each run in a git repo, SubHub lists the files that changed.
-- **SubHub never starts, downloads or signs in to anything by itself.** It never starts Ollama and never downloads a model. It spends a sub's usage only when an agent asks it to, or for the tiny test prompt of `subhub check`, `subhub list --refresh` and `subhub install`.
-- **There's a loop guard,** so a sub can't delegate further. Every run has a 30-minute timeout (`SUBHUB_TIMEOUT` seconds) and is stopped earlier if it shows no activity for 15 minutes (`SUBHUB_IDLE`); either way SubHub stops the sub's whole process tree, and the job can be continued with `subhub ask --continue <id>`.
+- **Subs run with full access, in the folder you call from.** The brief says what a sub may change. After each run in a git repo, SubHub lists the files that changed.
+- **Nothing starts by itself.** SubHub never signs in, starts Ollama or downloads a model on its own. It spends a sub's usage only when you or an agent ask it to, or for the test prompts above.
+- **There's a loop guard,** so a sub can't delegate further. Every run has a 30-minute timeout (`SUBHUB_TIMEOUT` seconds). When a run times out or stalls, SubHub stops its whole process tree.
 
 ## Ollama
 
-SubHub talks to Ollama's API (`OLLAMA_HOST`, local or remote). It doesn't use `ollama run`. It reads each model's capabilities from `/api/show` and uses everything the model supports:
+SubHub talks to Ollama's API (`OLLAMA_HOST`, local or remote), not `ollama run`. It reads each model's capabilities from `/api/show`:
 
 | Model reports | SubHub does |
 |---|---|
@@ -233,45 +300,30 @@ SubHub talks to Ollama's API (`OLLAMA_HOST`, local or remote). It doesn't use `o
 | context length | Raises `num_ctx` to the model's maximum, capped by `SUBHUB_OLLAMA_CTX` (default 65536); Ollama's default is much smaller |
 | cloud (`:cloud`) | Lists and uses it through your signed-in Ollama server |
 
-**Ollama using your other subs:** `subhub ollama [--model M] [task]` runs a local model as an agent with two extra tools, `subhub_list` and `subhub_ask`, so it can hand work to Claude, Codex, Gemini and the rest. Without a task it opens a chat. You can also run Claude Code or Codex on an Ollama model (`ollama launch claude`, `ollama launch codex`). They already have the SubHub plugin.
-
-SubHub never starts Ollama or downloads models.
-
-## Settings
-
-`~/.subhub/config.json` holds, per sub: on/off, what it's for, its default model, and notes added to every brief. A top-level `order` sets the order agents try subs in. A top-level `notes` is added to every brief for every sub (for example an answer style, so subs reply as tersely as your main agent). Ask your agent to "change my SubHub settings" (the `subhub-config` skill), or run:
-
-```sh
-subhub on|off <sub>
-subhub remove <sub>
-subhub connect|disconnect <claude|codex|gemini|cursor|all> [--no-rules]
-```
-
-Off means off: an off sub is refused by `subhub ask` (even with `--force` or `--continue`), left out of `subhub list`, skipped by the hook, the relay and `subhub check`, and its running jobs are stopped. A stopped job can be continued once the sub is on again.
+`subhub ollama [--model M] [task]` works the other way round: it runs a local model as an agent that can hand work to your other subs. Without a task it opens a chat.
 
 ## Repo layout
 
 ```
-.claude-plugin/marketplace.json   Claude Code (and Codex) marketplace
+.claude-plugin/marketplace.json   Claude Code marketplace
 .agents/plugins/marketplace.json  Codex marketplace
 plugins/subhub/
   .claude-plugin/plugin.json      Claude Code plugin
-  .codex-plugin/plugin.json       Codex plugin
+  .codex-plugin/plugin.json       Codex plugin (skills only)
   plugin.json                     Antigravity plugin
-  skills/subhub/SKILL.md          delegate to a sub (Agent Skills format)
+  agents/subhub.md                the sub-agent, as Claude Code gets it
+  skills/subhub/SKILL.md          using subs (Agent Skills format)
   skills/subhub-config/SKILL.md   settings and setup
-  agents/relay.md                 Claude Code: the subhub:relay agent
-  hooks/hooks.json                Claude Code: the redirect hook, off by default (subhub hook pretool)
-  bin/subhub.mjs                  the engine (Node.js 18+, built-in modules only)
+  bin/subhub.mjs                  the engine; its HARNESSES table holds every agent's format
   bin/subhub, bin/subhub.cmd      launchers for macOS/Linux and Windows
 test/safety.mjs                   fast checks for lost data and wrong accounts (seconds)
 test/smoke.mjs                    test against stand-in CLIs and a stand-in Ollama (CI: macOS, Linux, Windows)
 install.sh, install.ps1           one-line installers (macOS/Linux, Windows)
-SubHub/, SubHub.xcodeproj         optional macOS app (setup, switches and status)
+SubHub/, SubHub.xcodeproj         optional macOS app
 ```
 
 ## Requirements
 
-macOS, Linux or Windows with Node.js 18+, plus at least two AI CLIs signed in. Each sub's usage counts against that subscription. Check each provider's terms on scripted use and on using several accounts.
+macOS, Linux or Windows with Node.js 18+. Each subscription you want as a sub needs its command-line tool, signed in (`claude`, `codex`, `cursor-agent`, `agy`), or a running Ollama. On a Mac, the tools inside the Claude and ChatGPT or Codex apps count too. Each sub's usage counts against that subscription. Check each provider's terms on scripted use and on using several accounts.
 
 MIT licence.

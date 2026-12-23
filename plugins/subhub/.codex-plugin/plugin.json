@@ -1,7 +1,7 @@
 {
   "name": "subhub",
-  "version": "0.10.0-alpha",
-  "description": "Hand work to your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama) as sub-agents.",
+  "version": "0.11.0-alpha",
+  "description": "Sub-agents that run on your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama).",
   "author": { "name": "Pranay Desai" },
   "homepage": "https://github.com/PrimeNexes/SubHub",
   "license": "MIT",

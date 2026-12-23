@@ -1,6 +1,7 @@
 # SubHub installer for Windows (PowerShell):
 #   irm https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.ps1 | iex
-# Gets the repo (or uses this checkout), installs `subhub`, and connects every AI agent installed here.
+# Gets the repo (or uses this checkout), puts `subhub` on PATH and finds your AI accounts. It connects no agent on its own: it lists the
+# ones it finds, and you pick with `subhub connect <agent>`. To do it in one go, first: $env:SUBHUB_CONNECT = 'claude,codex'   (or all)
 $ErrorActionPreference = 'Stop'
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error 'SubHub needs Node.js 18 or newer: https://nodejs.org (winget install OpenJS.NodeJS.LTS)'; exit 1 }
 $here = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $null }
@@ -15,8 +16,5 @@ else {
     if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; Expand-Archive $zip $tmp
     if (Test-Path $src) { Remove-Item -Recurse -Force $src }; Move-Item (Join-Path $tmp 'SubHub-main') $src
   }
-  # Downloaded: agents install the plugin from GitHub, so they get updates from there.
-  if (-not $env:SUBHUB_MARKET) { $env:SUBHUB_MARKET = 'https://github.com/PrimeNexes/SubHub' }
 }
-$env:SUBHUB_REPO = $src
 node (Join-Path $src 'plugins/subhub/bin/subhub.mjs') install

@@ -198,10 +198,11 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 
 // ---------- running the engine (async, so the stand-in server keeps answering)
-const baseEnv = { ...process.env, HOME: H, USERPROFILE: H, PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}`, SUBHUB_MARKET: ROOT };
-for (const v of ["CLAUDECODE", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "SUBHUB_DEPTH", "SUBHUB_HOOK", "OLLAMA_API_KEY"]) delete baseEnv[v];
-const sh = (args, { env = {}, input, cwd = WORK } = {}) => new Promise((resolve) => {
-  const c = spawn(process.execPath, [ENGINE, ...args], { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
+// a variable that says who is calling, or where an agent keeps its files, must not reach it: it would leave the throwaway home
+const DROP = /^(CLAUDE|CODEX|SUBHUB|OLLAMA|ANTHROPIC|OPENAI|AGY_|XDG_|OPENCODE|KILO|COPILOT|GEMINI|ANTIGRAVITY|CURSOR|GROK|QWEN|KIRO|KIMI|CLINE|AI_AGENT$|AGENT$|PATH$)/i;
+const baseEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !DROP.test(k))), HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}` };
+const sh = (args, { env = {}, input, cwd = WORK, engine = ENGINE } = {}) => new Promise((resolve) => {
+  const c = spawn(engine.endsWith(".sh") ? "sh" : process.execPath, engine.endsWith(".sh") ? [engine] : [engine, ...args], { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
   let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
   if (input !== undefined) c.stdin.end(input); else c.stdin.end();
   c.on("close", (code) => resolve({ code, out, err }));
@@ -222,7 +223,10 @@ ok(Object.values(subs).filter((s) => s.email === "second@x.com").length === 1, "
 ok(subs["codex-1"]?.email === "cx@x.com" && subs["cursor-1"]?.email === "cur@x.com" && subs["gemini-1"]?.email === "g@x.com", "codex, cursor, gemini found", JSON.stringify(Object.keys(subs)));
 ok(subs["ollama-1"]?.state === "ok", "ollama found through its API");
 ok((st.found || []).some((f) => f.orgName === "Beta Corp"), "unsigned team organization listed under found");
-ok((st.agents || []).filter((a) => a.installed).length === 4, "four agents detected");
+const FOUR = ["claude", "codex", "cursor", "gemini"], EMPTY = path.join(H, "empty home");   // an empty home shows which agents the test computer has itself: SubHub also looks in /opt/homebrew/bin and the like
+mk(path.join(EMPTY, ".subhub", "registry.json"), JSON.stringify({ refreshed: Date.now(), subs: [{ name: "claude-1", provider: "claude", dir: "", email: "a@x.com", org: "o", label: "Claude", state: "ok" }] }));
+r = await sh(["status", "--json"], { env: { HOME: EMPTY, USERPROFILE: EMPTY, APPDATA: EMPTY, PATH: process.env.PATH } }); const its = JSON.parse(r.out).agents.filter((a) => a.installed).map((a) => a.id), seenHere = (st.agents || []).filter((a) => a.installed).map((a) => a.id);
+ok(FOUR.every((id) => seenHere.includes(id)) && seenHere.every((id) => FOUR.includes(id) || its.includes(id)) && !(st.agents || []).some((a) => a.connected), "four agents detected, none connected", JSON.stringify([seenHere, its]));
 
 // 2. list and models
 r = await sh(["list"]);
@@ -230,6 +234,9 @@ ok(r.out.includes("| claude-2 |") && r.out.includes("**Every Claude sub**"), "li
 ok(/`agent:8b`: 8B, 128K context, agent with tools, reads images, transcribes \.wav, thinks/.test(r.out), "ollama models show their capabilities", r.out.split("**ollama-1**")[1]?.slice(0, 300));
 ok(/`textonly:3b`: 3B, 8K context, text only/.test(r.out) && /big:cloud.*ollama\.com/.test(r.out), "text-only and cloud models labelled");
 r = await sh(["models", "codex-1"]); ok(r.out.includes("gpt-6-astra") && !r.out.includes("`x`"), "codex models from its catalog");
+{ const ids = {}; for (const s of ["claude-1", "codex-1", "cursor-1", "gemini-1", "ollama-1"]) try { const l = JSON.parse((await sh(["models", s, "--json"])).out); ids[s] = l.every((m) => m.about && Object.keys(m).join() === "id,about") ? l.map((m) => m.id).join(" ") : "bad row"; } catch (e) { ids[s] = String(e); }
+  ok(ids["claude-1"].startsWith("fable opus sonnet haiku opus[1m]") && ids["codex-1"] === "gpt-6-astra" && ids["cursor-1"] === "auto gpt-5.3-codex-high claude-opus-5-thinking-high" && ids["gemini-1"] === "gemini-3.8-flash-high gemini-3.8-flash-low" && ids["ollama-1"] === "agent:8b textonly:3b big:cloud", "models --json: every sub's models as { id, about }, with ids that ask takes", JSON.stringify(ids)); }
+r = await sh(["models", "nope-1", "--json"]); ok(r.code === 2, "models: unknown sub (exit 2)");
 
 // 3. ask
 const claude2 = Object.values(subs).find((s) => s.email === "second@x.com").name;
@@ -307,7 +314,7 @@ chats.length = 0; r = await sh(["ask", "--continue", id, "SECONDQ"]);
 ok(r.code === 0 && fs.existsSync(path.join(JOBS, id, "history.json")) && chats[0]?.users.length === 2 && chats[0].users[0].includes("FIRSTQ") && chats[0].users[1].includes("SECONDQ"), "continue: Ollama reloads the saved conversation", JSON.stringify(chats[0]?.users));
 // background run, progress while it runs, wait
 let t1 = Date.now(); r = await sh(["ask", "--bg", "--in", JW, "gemini-1", "default", "x\nSLOW"]); id = jobOf(r);
-ok(r.code === 0 && id && Date.now() - t1 < 4000 && /job wait/.test(r.out), "--bg returns at once with the job id", r.out + r.err);
+ok(r.code === 0 && id && Date.now() - t1 < 4000 && /started job/.test(r.out), "--bg returns at once with the job id", r.out + r.err);
 let seen = false;
 for (let i = 0; i < 40 && !seen; i++) { await pause(150); const t = await sh(["job", "tail", id]); seen = /run_command step [A-E]/.test(t.out) && meta(id).state === "running"; }
 ok(seen, "progress lines appear while the sub runs", fs.existsSync(path.join(JOBS, id, "progress.log")) ? fs.readFileSync(path.join(JOBS, id, "progress.log"), "utf8") : "no progress.log");
@@ -385,15 +392,14 @@ setMode("codex", "limit"); c0 = calls().length;
 r = await sh(["check", "codex-1", "--json"]); let cx = {}; try { cx = JSON.parse(r.out).subs[0]; } catch {}
 ok(cx.result === "limit" && cx.how === "free check" && Math.abs(cx.resets - (Date.now() + 7200000)) < 120000 && calls().slice(c0).join() === "codex app-server", "check: Codex rate limits from app-server, no prompt sent (limit, reset time)", JSON.stringify([cx, calls().slice(c0)]));
 setMode("codex", "credits"); await sh(["check", "codex-1"]);
-// list, status and the hook only read the stored health
+// list and status only read the stored health
 c0 = calls().length;
 r = await sh(["list"]);
 ok(!r.out.includes(`| ${claude2} |`) && new RegExp(`${claude2} \\(at its usage limit until (\\w+ \\d+ )?\\d\\d:\\d\\d`).test(r.out) && /cursor-1 \(not authorised for headless runs: .*Authentication required/.test(r.out) && /gemini-1 \(failing/.test(r.out) && /codex-1 \(out of credits/.test(r.out) && r.out.includes(`| ${teamSub} |`) && r.out.includes("| ollama-1 |"), "list: non-working subs go under Not ready with the reason and reset time", r.out.split("## Models")[0] + r.out.split("Not ready")[1]);
 r = await sh(["status"]); ok(new RegExp(`${claude2} .*at its usage limit until`).test(r.out) && /cursor-1 .*not authorised/.test(r.out), "status shows health per sub", r.out);
 r = await sh(["status", "--json"]); st = JSON.parse(r.out);
 ok(st.subs.find((s) => s.name === claude2).health.state === "limit" && st.subs.find((s) => s.name === claude2).health.usable === false && st.subs.find((s) => s.name === teamSub).health.usable === true, "status --json shows health per sub");
-await sh(["hook", "pretool"], { env: { SUBHUB_HOOK: "1" }, input: JSON.stringify({ session_id: "h", tool_name: "Agent", tool_input: { subagent_type: "general-purpose", prompt: "p-health" } }) });
-ok(calls().length === c0, "plain list, status and the hook never start a CLI", JSON.stringify(calls().slice(c0)));
+ok(calls().length === c0, "plain list and status never start a CLI", JSON.stringify(calls().slice(c0)));
 // ask: fails fast on a known limit, --force tries anyway (and learns)
 r = await sh(["ask", claude2, "default", "hi"]);
 ok(r.code === 9 && /usage limit/.test(r.err) && /--force/.test(r.err) && calls().length === c0, "ask: a sub known to be at its limit fails fast (exit 9) without starting the CLI", `${r.code} ${r.err}`);
@@ -415,143 +421,86 @@ setMode("cursor-agent", "role"); r = await sh(["ask", "cursor-1", "auto", "hi"])
 for (const t of ["claude2", "codex", "agy"]) setMode(t, "");
 regj = JSON.parse(rdf(REGF)); for (const s of regj.subs) delete s.health; fs.writeFileSync(REGF, JSON.stringify(regj));
 
-// 5c. Claude Code: the relay agent and the redirect hook (subhub hook pretool, PreToolUse on Agent|Task)
-const rd = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
-const PLUG = path.join(ROOT, "plugins", "subhub"), CFGF = path.join(H, ".subhub", "config.json");
-const hook = (input, { env = {}, home = H } = {}) => sh(["hook", "pretool"], { env: { HOME: home, USERPROFILE: home, ...env }, input: typeof input === "string" ? input : JSON.stringify(input) });
-const call = (type, prompt = "find the API endpoints", session = "sess-1", tool = "Agent") => ({ session_id: session, hook_event_name: "PreToolUse", tool_name: tool, cwd: WORK, tool_input: { description: "d", prompt, ...(type === undefined ? {} : { subagent_type: type }) } });
-const denied = (r) => { try { const o = JSON.parse(r.out).hookSpecificOutput; return r.code === 0 && o.hookEventName === "PreToolUse" && o.permissionDecision === "deny" && /subhub:relay/.test(o.permissionDecisionReason) && /repeat this exact call/.test(o.permissionDecisionReason); } catch { return false; } };
-const quiet = (r) => r.code === 0 && r.out === "" && r.err === "";
-const INST = path.join(H, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC = fs.readFileSync(ENGINE, "utf8"); mk(INST, ENGINE_SRC);   // `subhub` on PATH, the same version
-r = await hook(call("general-purpose", "p-default")); ok(quiet(r), "hook: off by default, so built-in sub-agents just run", JSON.stringify(r));
-r = await sh(["status"]); ok(/redirect hook: off .*"hook": true/.test(r.out), "status shows the hook off, and how to turn it on", r.out);
-r = await hook(call("general-purpose", "p-env1"), { env: { SUBHUB_HOOK: "1" } }); ok(denied(r), "hook: SUBHUB_HOOK=1 turns it on", JSON.stringify(r));
-const cfg0 = JSON.stringify({ ...JSON.parse(rd(CFGF) || "{}"), hook: true }); mk(CFGF, cfg0);   // on from here to the end
-r = await hook(call("general-purpose")); ok(denied(r), 'hook: "hook": true in config.json: general-purpose is denied once, pointing at subhub:relay', JSON.stringify(r));
-r = await hook(call("general-purpose")); ok(quiet(r), "hook: the same call again (same session and prompt) is allowed", JSON.stringify(r));
-r = await hook(call("general-purpose", "find the API endpoints", "sess-2")); ok(denied(r), "hook: the same prompt in another session is denied once");
-r = await hook(call("Explore", "p-explore")); ok(denied(r), "hook: Explore is denied once");
-r = await hook(call(undefined, "p-notype")); ok(denied(r), "hook: a call with no subagent_type is denied once");
-r = await hook(call("general-purpose", "p-task", "sess-1", "Task")); ok(denied(r), "hook: the older Task tool name is matched too");
-for (const t of ["subhub:relay", "code-reviewer", "fork", "Plan", "my-plugin:worker"]) { r = await hook(call(t, "p-" + t)); ok(quiet(r), `hook: ${t} is allowed`, JSON.stringify(r)); }
-r = await hook({ ...call("general-purpose", "p-bash"), tool_name: "Bash", tool_input: { command: "ls" } }); ok(quiet(r), "hook: other tools are allowed");
-r = await hook(call("general-purpose", "p-depth"), { env: { SUBHUB_DEPTH: "1" } }); ok(quiet(r), "hook: inside a sub (SUBHUB_DEPTH) it allows");
-r = await hook(call("general-purpose", "p-env"), { env: { SUBHUB_HOOK: "0" } }); ok(quiet(r), "hook: SUBHUB_HOOK=0 turns it off");
-fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0), hook: false })); r = await hook(call("general-purpose", "p-cfg")); ok(quiet(r), 'hook: "hook": false in config.json turns it off');
-fs.writeFileSync(CFGF, JSON.stringify({ ...JSON.parse(cfg0), hook_types: ["code-reviewer"] }));
-r = await hook(call("code-reviewer", "p-ov")); const r2 = await hook(call("general-purpose", "p-ov2"));
-ok(denied(r) && quiet(r2), "hook: hook_types in config.json replaces the redirect list", JSON.stringify([r, r2]));
-fs.writeFileSync(CFGF, cfg0);
-r = await sh(["status", "--json"]); st = JSON.parse(r.out); ok(st.hook?.on === true && st.hook.types.includes("Explore") && st.hook.loaded === false, "status --json reports the hook", JSON.stringify(st.hook));
-r = await sh(["status"]); ok(/redirect hook: on/.test(r.out) && /plugin manager/.test(r.out), "status shows the hook on, and that it needs the plugin manager install", r.out);
-for (const [bad, name] of [["{not json", "bad JSON"], ["", "empty stdin"], ['{"tool_name":"Agent","tool_input":"x"}', "tool_input not an object"], ['{"tool_name":"Agent","tool_input":{"subagent_type":7,"prompt":{"a":1}},"surprise":[1]}', "odd and unknown fields"], ["[]", "a JSON array"]]) {
-  r = await hook(bad); ok(quiet(r), `hook: ${name} is allowed`, JSON.stringify(r));
+// 5c. ask auto: the first ready sub in the user's order, never the caller's own account. Every job records which agent asked
+const rd = rdf, CFGF = path.join(H, ".subhub", "config.json"), conf = () => JSON.parse(rd(CFGF) || "{}"), agents = async () => Object.fromEntries(JSON.parse((await sh(["status", "--json"])).out).agents.map((a) => [a.id, a]));
+const setReg = (f) => { const g = JSON.parse(rdf(REGF)); f(Object.fromEntries(g.subs.map((s) => [s.name, s]))); g.refreshed = Date.now(); fs.writeFileSync(REGF, JSON.stringify(g)); };
+const auto = async (env = {}, args = []) => { const q = await sh(["ask", ...args, "auto", "default", "x\nhello"], { env }); return { ...q, job: meta(jobOf(q)) }; }, order = (...l) => sh(["set", "order", ...l]);
+fs.rmSync(path.join(H, ".subhub", "usage.json"), { force: true });   // the checks above used Codex up
+await order("gemini-1", "codex-1"); r = await auto(); ok(r.code === 0 && r.job.sub === "gemini-1" && r.out.includes("gemini ran") && r.job.from === null, "ask auto: the first sub in the user's order runs it", r.out + r.err);
+for (const [env, own, next, from] of [[{ ANTIGRAVITY_AGENT: "1" }, "gemini-1", "codex-1", "gemini"], [{ CODEX_THREAD_ID: "t" }, "codex-1", "gemini-1", "codex"], [{ CURSOR_AGENT: "1" }, "cursor-1", "gemini-1", "cursor"], [{ CLAUDECODE: "1" }, "claude-1", claude2, "claude"]]) {
+  await order(own, next); r = await auto(env); ok(r.code === 0 && r.job.sub === next && r.job.from === from, `ask auto from ${from}: skips ${own}, the account it runs on, and the job records who asked`, JSON.stringify([r.job.sub, r.job.from, r.err]));
+  const l = (await agents())[from].last; ok(l?.job === r.job.id && l.sub === next && l.state === "done" && l.started === r.job.started, `status --json: the last job ${from} started`, JSON.stringify(l));
 }
-// no usable sub: only the caller's own account (by email, or by its folder), the rest off, signed out or stopped
-const H2 = path.join(H, "home2"), REG2 = path.join(H2, ".subhub", "registry.json");
-const reg2 = (extra = []) => mk(REG2, JSON.stringify({ refreshed: Date.now(), subs: [
-  { name: "claude-1", provider: "claude", dir: "", email: "main@x.com", org: "org-main", label: "Claude Max", state: "ok" },
-  { name: "claude-2", provider: "claude", dir: path.join(H2, ".claude-b"), email: "b@x.com", org: "org-b", label: "Claude Pro", state: "ok" },
-  { name: "gemini-1", provider: "gemini", dir: "", email: "g@x.com", org: "google", label: "Google account", state: "signedout" },
-  { name: "ollama-1", provider: "ollama", dir: "", email: "this computer", org: "local", label: "Ollama", state: "stopped" }, ...extra] }));
-reg2(); mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-2": { on: false } }, order: [], hook: true })); mk(path.join(H2, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC);
-r = await hook(call("general-purpose", "p-none"), { home: H2 }); ok(quiet(r), "hook: no usable sub (own account, off, signed out, stopped): allowed", JSON.stringify(r));
-r = await hook(call("general-purpose", "p-none"), { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b"), CLAUDE_CODE_USER_EMAIL: "Main@x.com", CLAUDE_CODE_ORGANIZATION_UUID: "org-main" } });
-ok(quiet(r), "hook: the caller's own account by email is not a usable sub");
-mk(path.join(H2, ".subhub", "config.json"), JSON.stringify({ subs: { "claude-1": { on: false } }, order: [], hook: true }));
-r = await hook(call("general-purpose", "p-own"), { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b") } }); ok(quiet(r), "hook: the caller's own account by folder is not a usable sub", JSON.stringify(r));
-r = await hook(call("general-purpose", "p-own"), { home: H2 }); ok(denied(r), "hook: another Claude account that is on and ok is a usable sub");
-reg2([{ name: "codex-1", provider: "codex", dir: "", email: "cx@x.com", org: "plus", label: "ChatGPT Plus", state: "ok" }]);
-r = await hook(call("general-purpose", "p-codex"), { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b") } }); ok(denied(r), "hook: a ready Codex sub makes it redirect");
-const cxh = (health) => reg2([{ name: "codex-1", provider: "codex", dir: "", email: "cx@x.com", org: "plus", label: "ChatGPT Plus", state: "ok", health }]);
-const b2 = { home: H2, env: { CLAUDE_CONFIG_DIR: path.join(H2, ".claude-b") } };
-cxh({ state: "nocredits", reason: "x", checked: Date.now() }); r = await hook(call("general-purpose", "p-h1"), b2); ok(quiet(r), "hook: a sub out of credits is not usable");
-cxh({ state: "limit", reason: "x", checked: Date.now(), resets: Date.now() + 3600000 }); r = await hook(call("general-purpose", "p-h2"), b2); ok(quiet(r), "hook: a sub at its usage limit is not usable");
-cxh({ state: "noauth", reason: "x", checked: Date.now() }); r = await hook(call("general-purpose", "p-h3"), b2); ok(quiet(r), "hook: a sub not authorised for headless runs is not usable");
-cxh({ state: "limit", reason: "x", checked: Date.now() - 7200000, resets: Date.now() - 60000 }); r = await hook(call("general-purpose", "p-h4"), b2); ok(denied(r), "hook: a sub whose limit has reset is usable again");
-const INST2 = path.join(H2, ".subhub", "bin", "subhub.mjs");
-fs.writeFileSync(INST2, ENGINE_SRC.replace(/^const VERSION = "[^"]+"/m, 'const VERSION = "0.3.0-alpha"')); r = await hook(call("general-purpose", "p-v1"), b2); ok(quiet(r), "hook: subhub on PATH is another version: allowed (the relay couldn't work)", JSON.stringify(r));
-fs.rmSync(INST2); r = await hook(call("general-purpose", "p-v2"), b2); ok(quiet(r), "hook: subhub not installed on PATH: allowed");
-fs.writeFileSync(INST2, ENGINE_SRC); r = await hook(call("general-purpose", "p-v3"), b2); ok(denied(r), "hook: same version again: redirects");
+r = await sh(["ask", "cursor-1", "auto", "hi"], { env: { CURSOR_AGENT: "1" } }); const r6 = await sh(["ask", "gemini-1", "default", "hi"], { env: { ANTIGRAVITY_AGENT: "1" } }); ok(r.code === 6 && r6.code === 6, "Cursor and Antigravity can't use their own account either (exit 6)", r.err + r6.err);
+await order("gemini-1", "codex-1", "cursor-1"); setReg((s) => { s["gemini-1"].health = { state: "limit", reason: "x", checked: Date.now(), resets: Date.now() + 3600000 }; s["codex-1"].health = { state: "nocredits", reason: "x", checked: Date.now() }; });
+r = await auto(); ok(r.code === 0 && r.job.sub === "cursor-1", "ask auto: skips subs at their limit or out of credits", JSON.stringify([r.job.sub, r.err])); setReg((s) => { for (const x of Object.values(s)) delete x.health; });
+for (const n of [1, 2, 3]) mk(path.join(JOBS, "busy0" + n, "job.json"), JSON.stringify({ id: "busy0" + n, sub: "gemini-1", provider: "gemini", state: "running", started: Date.now(), pid: process.pid, timeout: 1800 }));
+r = await auto(); ok(r.code === 0 && r.job.sub === "codex-1", "ask auto: a sub with a free slot goes before a busy one", JSON.stringify([r.job.sub, r.err])); for (const n of [1, 2, 3]) fs.rmSync(path.join(JOBS, "busy0" + n), { recursive: true });
+await order("ollama-1", "gemini-1"); await sh(["set", "ollama-1", "model", "textonly:3b"]); r = await auto(); ok(r.job.sub === "gemini-1", "ask auto: never a text-only Ollama model", JSON.stringify([r.job.sub, r.err]));
+await sh(["set", "ollama-1", "model", "agent:8b"]); r = await auto(); ok(r.code === 0 && r.job.sub === "ollama-1" && r.job.model === "agent:8b", "ask auto: an Ollama model with tools is fine", JSON.stringify([r.job.sub, r.err])); await sh(["set", "ollama-1", "model"]);
+const use = (used, h) => ({ windows: { "5h": { label: "5h", group: "", used, resets: Date.now() + h * 3600000 } }, seen: Date.now() }); await order(); fs.writeFileSync(path.join(H, ".subhub", "usage.json"), JSON.stringify({ "gemini-1": use(80, 4), "codex-1": use(10, 4), [claude2]: use(40, 4) }));
+r = await auto({}, ["--bg"]); ok(r.code === 0 && r.job.sub === "codex-1" && /started job \w+ \(codex-1/.test(r.out), "ask auto without an order: the most free usage first, and --bg names the sub", r.out + r.err); await sh(["job", "wait", r.job.id, "30"]);
+{ const c0 = rd(CFGF), off = (keep) => fs.writeFileSync(CFGF, JSON.stringify({ subs: Object.fromEntries(Object.keys(regH()).filter((n) => n !== keep).map((n) => [n, { on: false }])), order: [] })), n0 = fs.readdirSync(JOBS).length;
+  off(); r = await auto(); ok(r.code === 7 && /no sub is ready: .*gemini-1 \(turned off\)/.test(r.err) && !r.out && fs.readdirSync(JOBS).length === n0, "ask auto: no sub is ready (exit 7), with the reason for each", `${r.code} ${r.err}`);
+  off("claude-1"); r = await auto({ CLAUDECODE: "1" }); ok(r.code === 7 && /claude-1 \(your own account\)/.test(r.err), "ask auto: only the caller's own account is left (exit 7)", `${r.code} ${r.err}`); fs.writeFileSync(CFGF, c0); }
+
+// 5e. set: what each sub is for, its model and notes, the order, and notes for all of them
+const subNow = async (n) => JSON.parse((await sh(["status", "--json"])).out).subs.find((s) => s.name === n);
+await sh(["off", "cursor-1"]); await sh(["set", "cursor-1", "use_for", "Long", "reviews"]); let sn = await subNow("cursor-1"); ok(sn.use_for === "Long reviews" && sn.use_for_default && sn.on === false, "set use_for keeps the sub's other settings (still off)", JSON.stringify(sn)); await sh(["on", "cursor-1"]);
+r = await sh(["list"]); ok(/\| cursor-1 \|[^\n]*\| Long reviews \|/.test(r.out), "list shows agents what the user set"); await sh(["set", "cursor-1", "use_for"]); r = await sh(["list"]); sn = await subNow("cursor-1"); ok(sn.use_for === "" && !/Long reviews/.test(r.out) && r.out.includes(sn.use_for_default), "set use_for with no text goes back to the usual one", r.out.split("## Models")[0]);
+await sh(["set", "codex-1", "model", "gpt-6-astra"]); await sh(["set", "codex-1", "notes", "Be terse."]); await sh(["set", "notes", "Never push."]); r = await sh(["ask", "codex-1", "default", "hi"]);
+ok(r.out.includes("gpt-6-astra") && /for this sub:\nBe terse\./.test(rd(path.join(JOBS, jobOf(r), "brief.txt"))) && /for every sub:\nNever push\./.test(rd(path.join(JOBS, jobOf(r), "brief.txt"))), "set model and notes: default runs that model, and both notes are in the brief", r.out + r.err);
+await sh(["set", "codex-1", "model", "default"]); await sh(["set", "codex-1", "notes"]); await sh(["set", "notes"]); ok(!conf().subs["codex-1"].model && !conf().subs["codex-1"].notes && !conf().notes, "model default and empty notes clear them", rd(CFGF));
+await order("codex-1", "gemini-1", "codex-1"); st = JSON.parse((await sh(["status", "--json"])).out); ok(st.order.slice(0, 2).join() === "codex-1,gemini-1" && st.order.length === st.subs.length, "set order: those first, then the rest by free usage", JSON.stringify(st.order));
+{ const c0 = rd(CFGF), bad = [["order", "codex-1", "nope-1"], ["nope-1", "notes", "x"], ["codex-1", "colour", "x"], ["codex-1", "model", "a b;c"], []], codes = []; for (const a of bad) codes.push((await sh(["set", ...a])).code); ok(codes.every((c) => c === 2) && rd(CFGF) === c0, "set refuses what it doesn't know and changes nothing (exit 2)", JSON.stringify(codes)); }
+await order(); fs.rmSync(path.join(H, ".subhub", "usage.json"), { force: true });
+
+// 5f. what ships: no hooks, one sub-agent, the same as the engine writes. A plugin copy of 0.10.0-alpha or older may still call the hook
+const PLUG = path.join(ROOT, "plugins", "subhub"), INST = path.join(H, ".subhub", "bin", "subhub.mjs"), ENGINE_SRC = fs.readFileSync(ENGINE, "utf8"); mk(INST, ENGINE_SRC);   // `subhub` on PATH, the same version
+const quiet = (r) => r.code === 0 && r.out === "" && r.err === "", hookCall = JSON.stringify({ session_id: "s", hook_event_name: "PreToolUse", tool_name: "Agent", cwd: WORK, tool_input: { description: "d", prompt: "find the API endpoints", subagent_type: "general-purpose" } });
+{ const c0 = rd(CFGF); fs.writeFileSync(CFGF, JSON.stringify({ ...conf(), hook: true })); const all = []; for (const [args, input] of [[["hook", "pretool"], hookCall], [["hook", "pretool"], ""], [["hook", "pretool"], "{not json"], [["hook"], hookCall]]) all.push(await sh(args, { input, env: { SUBHUB_HOOK: "1" } }));
+  ok(all.every(quiet) && !fs.existsSync(path.join(H, ".subhub", "hook-denied.json")), "hook: silent, exit 0 and nothing written, even where an old setting has it on", JSON.stringify(all)); fs.writeFileSync(CFGF, c0); }
+const tm = (args, input) => { const ts = []; for (let i = 0; i < 5; i++) { const s = Date.now(); spawnSync(process.execPath, args, { input, env: baseEnv, windowsHide: true }); ts.push(Date.now() - s); } return ts.sort((a, b) => a - b)[2]; };
+const tNode = tm(["-e", ""]), tHook = tm([ENGINE, "hook", "pretool"], hookCall); console.log(`      hook median ${tHook} ms (bare node start ${tNode} ms)`);
+ok(tHook < 1500 && tHook - tNode < 300, "hook: fast (median well under Node start-up + 300 ms)", `${tHook} ${tNode}`);
+const MANIFESTS = [path.join(PLUG, "plugin.json"), path.join(PLUG, ".claude-plugin", "plugin.json"), path.join(PLUG, ".codex-plugin", "plugin.json")];
+ok(!fs.existsSync(path.join(PLUG, "hooks")) && MANIFESTS.every((f) => !("hooks" in JSON.parse(rd(f)))) && fs.readdirSync(path.join(PLUG, "agents")).join() === "subhub.md", "the plugin ships no hooks, and one sub-agent", fs.readdirSync(PLUG).join());
+const SPACE = path.join(H, "a home"); fs.mkdirSync(path.join(SPACE, ".claude"), { recursive: true }); const lf = (s) => (s || "").replace(/\r\n/g, "\n"), shipped = lf(rd(path.join(PLUG, "agents", "subhub.md")));   // a space in the path: the engine writes the plain command, as the plugin has to
+r = await sh(["connect", "claude", "--show"], { env: { HOME: SPACE, USERPROFILE: SPACE } }); const showed = !fs.existsSync(path.join(SPACE, ".claude", "agents")) && r.out.includes(shipped); await sh(["connect", "claude"], { env: { HOME: SPACE, USERPROFILE: SPACE } });
+ok(shipped && rd(path.join(SPACE, ".claude", "agents", "subhub.md")) === shipped && showed, "the plugin's agents/subhub.md is what the engine writes for Claude Code (connect --show prints it)", rd(path.join(SPACE, ".claude", "agents", "subhub.md")));
+const ver = JSON.parse((await sh(["status", "--json"])).out).version;
+ok(MANIFESTS.every((f) => JSON.parse(rd(f)).version === ver) && shipped.includes(`Written by SubHub ${ver} #`)
+  && [path.join(ROOT, ".claude-plugin", "marketplace.json"), path.join(ROOT, ".agents", "plugins", "marketplace.json")].every((f) => { const m = JSON.parse(rd(f)); return m.metadata.version === ver && m.plugins.every((p) => p.version === ver); }), `every manifest has the engine's version (${ver})`);
 fs.writeFileSync(INST, ENGINE_SRC.replace(/^const VERSION = "[^"]+"/m, 'const VERSION = "0.3.0-alpha"'));
 r = await sh(["status"]); ok(/Warning: .*0\.3\.0-alpha.*subhub install/.test(r.out), "status warns when subhub on PATH is another version, and names the fix", r.out);
 r = await sh(["status", "--json"]); st = JSON.parse(r.out); ok(st.engine?.installed === "0.3.0-alpha" && st.engine.drift.length === 1, "status --json reports the engine versions and the drift", JSON.stringify(st.engine));
 fs.writeFileSync(INST, ENGINE_SRC); r = await sh(["status"]); ok(!/Warning:/.test(r.out), "status: no warning when the versions match", r.out);
-r = await hook(call("general-purpose", "p-x"), { home: path.join(H, "home3") }); ok(quiet(r), "hook: no registry at all: allowed", JSON.stringify(r));
-fs.writeFileSync(REG2, "{broken"); r = await hook(call("general-purpose", "p-y"), { home: H2 }); ok(quiet(r), "hook: unreadable registry: allowed");
-// the deny-once state is pruned by age
-const HS = path.join(H, ".subhub", "hook-denied.json"), hs = JSON.parse(rd(HS) || "{}");
-fs.writeFileSync(HS, JSON.stringify({ ...hs, stale: Date.now() - 2 * 86400000 })); await hook(call("general-purpose", "p-prune"));
-ok(!("stale" in JSON.parse(rd(HS) || "{}")) && Object.keys(JSON.parse(rd(HS))).length >= 1, "hook: deny-once entries older than a day are pruned");
-// speed: it runs before every sub-agent call
-const tm = (args, input) => { const ts = []; for (let i = 0; i < 5; i++) { const s = Date.now(); spawnSync(process.execPath, args, { input, env: { ...baseEnv, HOME: H, USERPROFILE: H }, windowsHide: true }); ts.push(Date.now() - s); } return ts.sort((a, b) => a - b)[2]; };
-const tNode = tm(["-e", ""]), tHook = tm([ENGINE, "hook", "pretool"], JSON.stringify(call("general-purpose", "p-time")));
-console.log(`      hook median ${tHook} ms (bare node start ${tNode} ms)`);
-ok(tHook < 1500 && tHook - tNode < 300, "hook: fast (median well under Node start-up + 300 ms)", `${tHook} ${tNode}`);
-// the plugin's agent and hooks files
-const agentMd = rd(path.join(PLUG, "agents", "relay.md")) || "", fm = agentMd.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || "";
-const fmv = (k) => fm.match(new RegExp(`^${k}:\\s*(.*)$`, "m"))?.[1]?.trim();
-ok(fmv("name") === "relay" && fmv("model") === "haiku" && fmv("tools") === "Bash" && /^"An optional sub-agent .*"$/.test(fmv("description") || "") && !/instead of general-purpose/.test(fm), "plugin agent agents/relay.md: name relay, haiku, Bash only, quoted description that leaves the choice to Claude", fm.slice(0, 200));
-ok(/subhub ask --bg/.test(agentMd) && /subhub job wait <job id> 540/.test(agentMd) && /--continue/.test(agentMd) && /SUBHUB_RELAY_FAILED/.test(agentMd) && /at most ONE other sub/.test(agentMd), "relay agent: bg ask, bounded waits, follow-ups, one fallback, fixed failure line");
-let hj = null; try { hj = JSON.parse(rd(path.join(PLUG, "hooks", "hooks.json"))); } catch {}
-const hk = hj?.hooks?.PreToolUse?.[0], hcmd = hk?.hooks?.[0]?.command || "";
-ok(hk?.matcher === "Agent|Task" && hk.hooks[0].type === "command" && hcmd.includes('"${CLAUDE_PLUGIN_ROOT}/bin/subhub.mjs"') && /^node /.test(hcmd) && hcmd.endsWith(" hook pretool"), "plugin hooks/hooks.json: PreToolUse on Agent|Task runs node <plugin>/bin/subhub.mjs hook pretool", JSON.stringify(hj));
-const ran = spawnSync(hcmd.replace("${CLAUDE_PLUGIN_ROOT}", PLUG), { shell: true, input: JSON.stringify(call("general-purpose", "p-hookfile")), env: { ...baseEnv, HOME: H, USERPROFILE: H }, encoding: "utf8", windowsHide: true });
-ok(denied({ code: ran.status, out: ran.stdout }), "the hooks.json command line itself runs and denies", JSON.stringify([ran.status, ran.stdout, ran.stderr]));
-const ver = JSON.parse((await sh(["status", "--json"])).out).version;
-ok([path.join(PLUG, "plugin.json"), path.join(PLUG, ".claude-plugin", "plugin.json"), path.join(PLUG, ".codex-plugin", "plugin.json")].every((f) => JSON.parse(rd(f)).version === ver)
-  && [path.join(ROOT, ".claude-plugin", "marketplace.json"), path.join(ROOT, ".agents", "plugins", "marketplace.json")].every((f) => { const m = JSON.parse(rd(f)); return m.metadata.version === ver && m.plugins.every((p) => p.version === ver); }), `every manifest has the engine's version (${ver})`);
 
-// 6. agents: connect and disconnect (with the always-on rule in each agent's global rules file)
+// 6. agents: connect and disconnect (test/safety.mjs does every harness on its own)
 const CMD = path.join(H, ".claude", "CLAUDE.md"), AMD = path.join(H, ".codex", "AGENTS.md"), GMD = path.join(H, ".gemini", "config", "AGENTS.md");
-const CMD0 = "# My rules\n\nUse tabs.", AMD0 = "# Codex rules\r\n\r\nBe brief.\r\n";
-mk(CMD, CMD0);
-let amdReal = AMD;
-if (!WIN) { amdReal = path.join(H, "dotfiles", "AGENTS.md"); mk(amdReal, AMD0); fs.chmodSync(amdReal, 0o640); fs.symlinkSync(amdReal, AMD); } else mk(AMD, AMD0);
-const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
-const blocks = (t) => (t || "").split("<!-- subhub:start").length - 1;
-r = await sh(["connect", "all", "--no-rules"]);
-ok(read(CMD) === CMD0 && read(AMD) === AMD0 && !fs.existsSync(GMD) && !fs.existsSync(CMD + ".subhub-backup"), "connect --no-rules writes no rule", r.out + r.err);
-r = await sh(["connect", "claude"], { env: { SUBHUB_NO_RULES: "1" } }); ok(read(CMD) === CMD0, "SUBHUB_NO_RULES=1 writes no rule");
-r = await sh(["connect", "all"]);
-ok(r.out.includes(`always-on rule in ${CMD}`) && r.out.includes(`always-on rule in ${GMD}`) && /Cursor: connected; no global rules file/.test(r.out), "connect says which file has the rule", r.out);
-for (const [f, orig, name] of [[CMD, CMD0, "Claude Code"], [AMD, AMD0, "Codex"]]) {
-  const t = read(f) || "";
-  ok(t.startsWith(orig) && blocks(t) === 1 && t.includes("run `subhub list` once per task") && t.includes("It's your choice") && !/Before starting a built-in sub-agent|fully used/.test(t) && t.trimEnd().endsWith("<!-- subhub:end -->"), `${name}: rule added after the existing content`, JSON.stringify(t.slice(0, 120)));
-  ok(read(f + ".subhub-backup") === orig, `${name}: original backed up`);
-}
-ok(/\r\n<!-- subhub:start[^\n]*\r\n## /.test(read(AMD)), "Codex: CRLF file gets CRLF lines");
-if (!WIN) ok(fs.lstatSync(AMD).isSymbolicLink() && (fs.statSync(amdReal).mode & 0o777) === 0o640, "symlinked rules file stays a symlink, mode kept");
-ok(blocks(read(GMD)) === 1 && read(GMD).startsWith("<!-- subhub:start") && !fs.existsSync(GMD + ".subhub-backup"), "Antigravity: missing rules file created, no backup");
-ok(!fs.existsSync(path.join(H, ".cursor", "AGENTS.md")) && !fs.readdirSync(path.join(H, ".cursor")).some((f) => /\.md$/i.test(f)), "Cursor: no rules file written");
-await sh(["connect", "claude"]); ok(blocks(read(CMD)) === 1 && read(CMD).startsWith(CMD0), "second connect leaves one block");
-fs.writeFileSync(CMD, read(CMD).replace(/<!-- subhub:start[\s\S]*?<!-- subhub:end -->/, "<!-- subhub:start v1.0.0 -->\nold text\n<!-- subhub:end -->") + "after\n");
-await sh(["connect", "claude"]); let t = read(CMD);
-ok(blocks(t) === 1 && !t.includes("old text") && t.includes("SUBHUB_DEPTH") && t.startsWith(CMD0) && t.endsWith("<!-- subhub:end -->\nafter\n"), "older block replaced in place", JSON.stringify(t));
-fs.writeFileSync(CMD, t.replace(/after\n$/, ""));
-ok(t.includes("try one other sub once") && t.includes("once per task") && !t.includes("subhub:relay") && !read(AMD).includes("subhub:relay"), "rule has the retry limit; no relay line without the Claude Code plugin install", JSON.stringify(t));
-const IPJ = path.join(H, ".claude", "plugins", "installed_plugins.json"); mk(IPJ, JSON.stringify({ version: 2, plugins: { "subhub@subhub": [{ scope: "user" }] } }));
-await sh(["connect", "claude"]); t = read(CMD);
-ok(blocks(t) === 1 && t.includes("subagent_type `subhub:relay`") && t.startsWith(CMD0) && !read(AMD).includes("subhub:relay"), "with the plugin installed, only the Claude Code rule names the relay agent, replaced in place", JSON.stringify(t));
-r = await sh(["status", "--json"]); ok(JSON.parse(r.out).hook.loaded === true, "status: hook loaded with the plugin installed");
-fs.rmSync(IPJ); await sh(["connect", "claude"]); ok(!read(CMD).includes("subhub:relay") && blocks(read(CMD)) === 1, "relay line goes again when the plugin isn't installed");
-r = await sh(["status", "--json"]); st = JSON.parse(r.out);
-const ag = Object.fromEntries(st.agents.map((a) => [a.id, a]));
-ok(ag.claude.rules === true && ag.claude.rulesFile === CMD && ag.codex.rules && ag.gemini.rules && ag.cursor.rules === false && ag.cursor.rulesFile === null && "connected" in ag.claude, "status --json reports the rule per agent", JSON.stringify(st.agents));
-r = await sh(["status"]); ok(r.out.includes(`always-on rule in ${CMD}`), "status shows the rule file");
-
-const cur = JSON.parse(fs.readFileSync(path.join(H, ".cursor", "cli-config.json"), "utf8"));
-ok(fs.existsSync(path.join(H, ".claude", "skills", "subhub", "skills", "subhub", "SKILL.md")) && JSON.parse(fs.readFileSync(path.join(H, ".claude", "settings.json"), "utf8")).permissions.allow.includes("Bash(subhub *)"), "Claude Code connected (plugin + rule)");
-ok(fs.existsSync(path.join(H, ".codex", "skills", "subhub", "SKILL.md")) && fs.readFileSync(path.join(H, ".codex", "rules", "subhub.rules"), "utf8").includes('prefix_rule(pattern = ["subhub"]'), "Codex connected (skill + rule)");
-ok(fs.existsSync(path.join(H, ".gemini", "config", "skills", "subhub", "SKILL.md")) && JSON.parse(fs.readFileSync(path.join(H, ".gemini", "antigravity-cli", "settings.json"), "utf8")).permissions.allow.includes("command(subhub)"), "Antigravity connected (skill + rule)");
-ok(cur.permissions.allow.includes("Shell(ls)") && cur.permissions.allow.includes("Shell(subhub)") && fs.existsSync(path.join(H, ".cursor", "skills", "subhub", "SKILL.md")), "Cursor connected, its own rules kept");
-await sh(["disconnect", "all"]);
-const cur2 = JSON.parse(fs.readFileSync(path.join(H, ".cursor", "cli-config.json"), "utf8"));
-ok(cur2.permissions.allow.join() === "Shell(ls)" && !fs.existsSync(path.join(H, ".cursor", "skills", "subhub")) && !fs.existsSync(path.join(H, ".codex", "rules", "subhub.rules")), "disconnect removes exactly what was added");
-ok(read(CMD) === CMD0 && read(AMD) === AMD0, "disconnect restores the rules files byte for byte", JSON.stringify([read(CMD), read(AMD)]));
-ok(!fs.existsSync(GMD), "disconnect removes the rules file SubHub created");
-if (!WIN) ok(fs.lstatSync(AMD).isSymbolicLink(), "symlink still a symlink after disconnect");
-r = await sh(["status", "--json"]); ok(JSON.parse(r.out).agents.every((a) => a.rules === false), "status: no rule after disconnect");
+const CMD0 = "# My rules\n\nUse tabs.", AMD0 = "# Codex rules\r\n\r\nBe brief.\r\n", at = (...p) => path.join(H, ...p), allowOf = (...p) => JSON.parse(rd(at(...p))).permissions.allow;
+mk(CMD, CMD0); mk(at(".config", "opencode", "opencode.json"), "{}");
+let amdReal = AMD; if (!WIN) { amdReal = path.join(H, "dotfiles", "AGENTS.md"); mk(amdReal, AMD0); fs.symlinkSync(amdReal, AMD); } else mk(AMD, AMD0);
+const FILE = { claude: at(".claude", "agents", "subhub.md"), codex: at(".codex", "agents", "subhub.toml"), cursor: at(".cursor", "agents", "subhub.md"), gemini: at(".gemini", "config", "agents", "subhub.md") }, SKILLS = [".claude", ".codex", ".cursor", ".gemini/config"].map((d) => at(d, "skills", "subhub", "SKILL.md"));
+const SELF = WIN || /[^\w./-]/.test(at(".subhub")) ? "subhub" : at(".subhub", "bin", "subhub"), names = [...new Set(["subhub", SELF])];
+r = await sh(["connect", "claude", "codex", "cursor", "antigravity"]);
+ok(r.code === 0 && ["Claude Code: connected (~", "Codex: connected (~", "Cursor: connected (~", "Antigravity: connected (~"].every((x) => r.out.includes(x)) && [...Object.values(FILE), ...SKILLS].every((f) => /Written by SubHub/.test(rd(f))), "connect writes each agent's sub-agent and skill, and says where", r.out + r.err);
+{ const fm = rd(FILE.claude).match(/^---\n([\s\S]*?)\n---/)?.[1] || "", v = (k) => fm.match(new RegExp(`^${k}: (.*)$`, "m"))?.[1];
+  ok(v("name") === "subhub" && v("model") === "haiku" && v("tools") === "Bash" && /Optional: the built-in sub-agents stay fine/.test(v("description")) && !/hooks|instead of/.test(fm), "Claude Code's sub-agent: Haiku, Bash only, and it leaves the choice to Claude", fm); }
+ok([FILE.claude, FILE.codex, FILE.cursor, FILE.gemini].every((f) => rd(f).includes(`${SELF} ask --bg <sub> <model>`) && rd(f).includes(`${SELF} job wait <job id> `) && /--continue <job id>/.test(rd(f)) && /SUBHUB_FAILED/.test(rd(f))), "each one asks in the background, waits in steps, follows up, and has one line for a failure");
+ok(allowOf(".claude", "settings.json").join() === names.flatMap((c) => ["list", "ask", "job"].map((v) => `Bash(${c} ${v} *)`)).join(), "Claude Code may run list, ask and job, nothing else", rd(at(".claude", "settings.json")));
+ok(rd(at(".codex", "rules", "subhub.rules")).includes(`prefix_rule(pattern = [${JSON.stringify(names)}, ["list","ask","job"`), "Codex has its rule", rd(at(".codex", "rules", "subhub.rules")));
+ok(allowOf(".cursor", "cli-config.json").join() === ["Shell(ls)", ...names.map((c) => `Shell(${c})`)].join() && JSON.parse(rd(at(".gemini", "antigravity-cli", "settings.json"))).trustedWorkspaces[0] === "/x" && allowOf(".gemini", "antigravity-cli", "settings.json").includes("command(subhub ask)"), "Cursor and Antigravity have theirs, next to the user's own settings");
+ok(rd(CMD) === CMD0 && rd(AMD) === AMD0 && !fs.existsSync(GMD) && !fs.existsSync(CMD + ".subhub-backup") && !JSON.parse(rd(at(".claude", "settings.json"))).statusLine && (WIN || fs.lstatSync(AMD).isSymbolicLink()), "CLAUDE.md, AGENTS.md and the status line are never touched");
+let ag = await agents(); ok(FOUR.every((id) => ag[id].connected && ag[id].state === "on" && ag[id].runs === "free" && ag[id].files.length === (id === "codex" ? 4 : 3) && ag[id].agentFile.startsWith("~")) && ag.opencode.installed && !ag.opencode.connected && ag.opencode.state === "off", "status --json: which agents are connected, and their files", JSON.stringify(ag));
+r = await sh(["status"]); ok(/Claude Code +connected/.test(r.out) && /OpenCode +not connected \(subhub connect opencode\)/.test(r.out) && /Codex +connected, last used \d/.test(r.out), "status says so too, with the command to connect the rest", r.out);
+await sh(["connect", "claude", "--ask"]); ag = await agents(); ok(ag.claude.runs === "asks" && !/subhub/.test(rd(at(".claude", "settings.json"))) && /Claude Code +connected, asks before each/.test((await sh(["status"])).out), "connect --ask: Claude Code keeps asking before each subhub command", JSON.stringify(ag.claude));
+r = await sh(["connect", "all"]); ag = await agents(); ok(r.code === 0 && ag.claude.runs === "free" && ag.opencode.connected && Object.values(ag).every((a) => a.connected === a.installed), "connect all: every agent on this computer, and no others", r.out + r.err);
+r = await sh(["connect"]); const rn = await sh(["connect", "nope"]); ok(r.code === 2 && rn.code === 2 && /unknown agent 'nope'/.test(rn.err), "connect without a name, or with an unknown one (exit 2)", r.err + rn.err);
+await sh(["disconnect", "codex"]); ag = await agents(); ok(!ag.codex.connected && !fs.existsSync(FILE.codex) && !fs.existsSync(at(".codex", "rules", "subhub.rules")) && ag.claude.connected, "disconnect takes one agent off", JSON.stringify(ag.codex));
+await sh(["disconnect", "all"]); ag = await agents();
+ok(!Object.values(ag).some((a) => a.connected || a.files.length) && ![...Object.values(FILE), ...SKILLS].some((f) => fs.existsSync(f)) && allowOf(".cursor", "cli-config.json").join() === "Shell(ls)" && rd(at(".gemini", "antigravity-cli", "settings.json")).replace(/\s/g, "") === '{"trustedWorkspaces":["/x"]}' && !fs.existsSync(at(".claude", "settings.json")), "disconnect all removes exactly what was added", JSON.stringify(Object.values(ag).filter((a) => a.connected || a.files.length)));
+ok(rd(CMD) === CMD0 && rd(AMD) === AMD0, "and the rules files are still as they were");
 
 // 6b. usage and reset tracking
 const USAGEF = path.join(H, ".subhub", "usage.json"), usage = () => JSON.parse(rdf(USAGEF) || "{}");
@@ -576,24 +525,25 @@ fs.writeFileSync(MODEF.claude2, ""); { const rg = JSON.parse(rdf(REGF)); delete 
 let uf = usage(); uf[claude2].windows["5h"].resets = Date.now() - 1000; fs.writeFileSync(USAGEF, JSON.stringify(uf));
 r = await sh(["usage"]); ok(new RegExp(`${claude2} .*5h 0% used \\(reset since\\)`).test(r.out), "a window whose reset time passed counts as unused", r.out);
 // status line tap: records the session account's limits and still prints the user's own status line
-const C2 = path.join(H, ".claude-acct2"), S2 = path.join(C2, "settings.json");
+const C2 = path.join(H, ".claude-acct2"), S1 = path.join(H, ".claude", "settings.json"), S2 = path.join(C2, "settings.json");
 fs.writeFileSync(S2, JSON.stringify({ statusLine: { type: "command", command: "echo MYLINE", padding: 1 } }));
-await sh(["connect", "claude"]);
-let st2 = JSON.parse(rdf(S2)); ok(/subhub\.mjs" statusline/.test(st2.statusLine.command) && st2.statusLine.padding === 1, "connect claude puts the tap in front of each Claude folder's status line", JSON.stringify(st2));
+await sh(["connect", "claude"]); let st2 = JSON.parse(rdf(S2)); ok(st2.statusLine.command === "echo MYLINE" && !JSON.parse(rdf(S1)).statusLine, "connect claude leaves every status line alone", JSON.stringify(st2));
+r = await sh(["tracking"]); ok(r.code === 2 && JSON.parse(rdf(S2)).statusLine.command === "echo MYLINE", "tracking without on or off changes nothing (exit 2)", r.err);
+r = await sh(["tracking", "on"]); st2 = JSON.parse(rdf(S2)); st = JSON.parse((await sh(["status", "--json"])).out).statusline;
+ok(/subhub\.mjs" statusline/.test(st2.statusLine.command) && st2.statusLine.padding === 1 && /subhub\.mjs" statusline/.test(JSON.parse(rdf(S1)).statusLine.command), "tracking on puts the tap in front of each Claude folder's status line", JSON.stringify(st2));
+ok(st.wanted === true && st.on.length === 3 && !st.off.length && /Usage tracking .*: on in \S*~\S\.claude/.test((await sh(["status"])).out), "status shows tracking, and in which folders", JSON.stringify(st));
 const soon = Math.floor(Date.now() / 1000) + 1800;
 r = await sh(["statusline"], { env: { CLAUDE_CONFIG_DIR: C2 }, input: JSON.stringify({ model: {}, rate_limits: { five_hour: { used_percentage: 30, resets_at: soon }, seven_day: { used_percentage: 12.5, resets_at: soon + 500000 } } }) });
 ok(r.out.trim() === "MYLINE" && usage()[claude2].windows["5h"].used === 30 && usage()[claude2].via === "statusline", "statusline: records rate_limits for that folder's account and prints the user's own status line", r.out + JSON.stringify(usage()[claude2]));
 const asHost = { CLAUDECODE: "1", CLAUDE_CONFIG_DIR: C2 };
 r = await sh(["usage", "--json"], { env: asHost }); let adv = {}; try { adv = JSON.parse(r.out).advice; } catch {}
 ok(adv.mode === "spend" && /resets .*what's unused then is lost/.test(adv.text), "host advice: own window resets soon with room left", JSON.stringify(adv));
-r = await hook(call("general-purpose", "p-spend"), { env: asHost }); ok(quiet(r), "hook: lets built-in sub-agents run while the own account should be used up before its reset", JSON.stringify(r));
 await sh(["statusline"], { env: { CLAUDE_CONFIG_DIR: C2 }, input: JSON.stringify({ rate_limits: { five_hour: { used_percentage: 91, resets_at: soon + 3600 } } }) });
 r = await sh(["usage", "--json"], { env: asHost }); try { adv = JSON.parse(r.out).advice; } catch {}
 ok(adv.mode === "save" && /91% of its 5h limit/.test(adv.text), "host advice: own account near its limit: subs can take work off it", JSON.stringify(adv));
-await sh(["disconnect", "claude"]); st2 = JSON.parse(rdf(S2));
-ok(st2.statusLine?.command === "echo MYLINE" && st2.statusLine.padding === 1, "disconnect claude restores the user's own status line", JSON.stringify(st2));
-await sh(["connect", "claude", "--no-statusline"]); ok(JSON.parse(rdf(S2)).statusLine.command === "echo MYLINE", "connect --no-statusline leaves the status line alone");
-await sh(["disconnect", "claude"]);
+await sh(["install"]); await sh(["disconnect", "claude"]); ok(/subhub\.mjs" statusline/.test(JSON.parse(rdf(S2)).statusLine.command), "tracking stays on through install and disconnect: only the user turns it off");
+await sh(["tracking", "off"]); st2 = JSON.parse(rdf(S2)); st = JSON.parse((await sh(["status", "--json"])).out).statusline;
+ok(st2.statusLine?.command === "echo MYLINE" && st2.statusLine.padding === 1 && st.wanted === false && !st.on.length, "tracking off restores the user's own status line", JSON.stringify([st2, st]));
 
 // 6c. update: the agent CLIs' own update commands, then model lists; only on subhub update
 r = await sh(["update", "--dry-run"]);
@@ -685,18 +635,31 @@ const c3 = Object.values(cs).find((x) => x.email === "cx3@x.com");
 ok(r.code === 0 && rd(path.join(CX2, "auth.json")) === c2auth && c3 && !sameDir(c3.folder, CX2) && !Object.values(cs).some((x) => x.email === "cx2@x.com") && rd(CDEF) === cdef0, "signin codex --new after remove: new folder, removed codex-2's saved sign-in kept", JSON.stringify([r.out, r.err, cs]));
 for (const x of Object.values(cs)) if (x.name !== "codex-1") await sh(["remove", x.name]);
 
-// 7. install and remove
-r = await sh(["install"], { env: { SUBHUB_REPO: ROOT } });
-ok(fs.existsSync(path.join(H, ".subhub", "bin", "subhub.mjs")) && fs.existsSync(path.join(H, ".subhub", "bin", WIN ? "subhub.cmd" : "subhub")), "install puts the engine and launcher in ~/.subhub/bin", r.out + r.err);
-ok(r.out.includes(`always-on rule in ${CMD}`) && blocks(read(CMD)) === 1, "install writes the rule and says where", r.out);
-ok(/Checking which subs actually work.*test prompt/.test(r.out) && /^gemini-1 .* working/m.test(r.out), "install checks the subs and says it uses a test prompt", r.out);
-await sh(["disconnect", "all"]); r = await sh(["install", "--no-check"], { env: { SUBHUB_REPO: ROOT, SUBHUB_NO_RULES: "1" } });
-ok(read(CMD) === CMD0 && !fs.existsSync(GMD) && r.out.includes("always-on rule skipped"), "SUBHUB_NO_RULES=1 install writes no rule", r.out);
-ok(/Skipped checking/.test(r.out) && !/Checking which subs/.test(r.out), "install --no-check runs no test prompts", r.out);
+// 7. install, updates and uninstall
+await sh(["disconnect", "all"]); const runs = (from) => calls().slice(from).filter((c) => / run\b/.test(c)), on = async () => Object.values(await agents()).filter((a) => a.connected).map((a) => a.id).join();
+c0 = calls().length; r = await sh(["install", "--no-rules", "--no-check"]);
+ok(r.code === 0 && fs.existsSync(path.join(H, ".subhub", "bin", "subhub.mjs")) && fs.existsSync(path.join(H, ".subhub", "bin", WIN ? "subhub.cmd" : "subhub")), "install puts the engine and launcher in ~/.subhub/bin", r.out + r.err);
+ok(await on() === "" && /Found, not connected: Claude Code, Codex, Cursor, Antigravity, OpenCode/.test(r.out) && /subhub connect claude codex cursor gemini opencode/.test(r.out) && !fs.existsSync(FILE.claude), "install connects nothing by itself: it lists the agents it found, and how to connect them", r.out);
+ok(!runs(c0).length && /`subhub check` tests which subs work/.test(r.out) && rd(CMD) === CMD0 && rd(AMD) === AMD0 && !fs.existsSync(GMD), "install sends no test prompt and writes no rule", JSON.stringify(calls().slice(c0)));
+c0 = calls().length; r = await sh(["install", "--check"]); ok(/Testing your subs: .*tiny prompt/.test(r.out) && /^gemini-1 .* working/m.test(r.out) && runs(c0).length > 0, "install --check tests the subs, and says it sends a prompt", r.out);
 if (!WIN) { const l = spawnSync(path.join(H, ".local", "bin", "subhub"), ["version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "~/.local/bin/subhub runs", l.stderr); }
 else { const l = spawnSync("cmd.exe", ["/d", "/c", path.join(H, ".subhub", "bin", "subhub.cmd"), "version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "subhub.cmd runs", l.stderr); }
+r = await sh(["install", "--connect", "claude,codex"]); ok(r.code === 0 && await on() === "claude,codex", "install --connect connects the agents it names", r.out + r.err);
+r = await sh(["install"], { env: { SUBHUB_CONNECT: "cursor" }, engine: WIN ? ENGINE : path.join(ROOT, "install.sh") });
+ok(r.code === 0 && await on() === "claude,codex,cursor", "SUBHUB_CONNECT does the same for the one-line installer, next to those already connected", r.out + r.err);
+// an update: the same engine under another version, with other words in the sub-agent
+const OLD = path.join(H, "old", "plugins", "subhub"), oldEngine = path.join(OLD, "bin", "subhub.mjs"); fs.cpSync(PLUG, OLD, { recursive: true });
+fs.writeFileSync(oldEngine, ENGINE_SRC.replace(/^const VERSION = "[^"]+"/m, 'const VERSION = "0.10.9-alpha"').replace("You are SubHub's relay.", "You are the relay.")); const claudeFile = rd(FILE.claude), codexFile = rd(FILE.codex);
+await sh(["connect", "claude"], { engine: oldEngine }); await sh(["connect", "codex", "--ask"], { engine: oldEngine }); ag = await agents();
+ok(ag.claude.state === "update" && ag.codex.state === "update" && ag.cursor.state === "on" && /Claude Code +connected, needs an update/.test((await sh(["status"])).out), "status: an agent connected by another version needs an update", JSON.stringify([ag.claude, ag.codex]));
+r = await sh(["install"]); ag = await agents(); ok(r.code === 0 && await on() === "claude,codex,cursor" && rd(FILE.claude) === claudeFile && rd(FILE.codex) === codexFile && ag.claude.state === "on" && ag.claude.runs === "free" && ag.codex.runs === "asks", "install brings the connected agents up to date, and Codex still asks", JSON.stringify([r.out, ag.claude, ag.codex]));
 const team = Object.values(subs).find((s) => /Acme/.test(s.label)).name;
 await sh(["remove", team]); r = await sh(["status", "--json", "--refresh"]); ok(!JSON.parse(r.out).subs.some((s) => s.name === team), "removed sub isn't added back");
+// uninstall: out of every agent and off PATH; the sign-ins, settings and jobs stay
+mk(path.join(H, ".subhub", "accounts", "claude-9", "who.json"), "{}"); await sh(["tracking", "on"]); await sh(["set", "notes", "Mine."]); const jobs0 = fs.readdirSync(JOBS).length, cur0 = rd(S2);
+r = await sh(["uninstall"]); ok(r.code === 0 && ![...Object.values(FILE), ...SKILLS, at(".codex", "rules", "subhub.rules"), at(".local", "bin", "subhub"), at(".subhub", "bin"), at(".subhub", "plugin"), at(".subhub", "cache")].some((f) => fs.existsSync(f)), "uninstall removes SubHub's files, its rules and the command", r.out + r.err);
+ok(/statusline/.test(cur0) && JSON.parse(rd(S2)).statusLine.command === "echo MYLINE" && allowOf(".cursor", "cli-config.json").join() === "Shell(ls)" && rd(CMD) === CMD0 && rd(AMD) === AMD0, "uninstall gives back the status line and leaves the user's own settings", rd(S2));
+ok(["accounts/claude-9/who.json", "registry.json", "config.json"].every((f) => fs.existsSync(at(".subhub", f))) && conf().notes === "Mine." && fs.readdirSync(JOBS).length === jobs0 && /still in ~/.test(r.out), "uninstall keeps the sign-ins, settings and jobs in ~/.subhub, and says so", r.out);
 
 server.close();
 console.log((failures ? `\n${failures} FAILED` : "\nAll passed") + ` (${process.platform}, node ${process.version}, ${((Date.now() - T0) / 1000).toFixed(1)}s)`);

@@ -1,33 +1,39 @@
 #!/usr/bin/env node
-// SubHub: lets any AI agent on this computer hand work to your other AI subscriptions ("subs").
+// SubHub: a sub-agent provider for the AI agents on this computer. When one of them starts a sub-agent, SubHub is one of
+// the choices, and that sub-agent runs on another of your AI subscriptions (a "sub").
 // One file, Node.js 18+ built-ins only, macOS / Linux / Windows. No daemon: it finds every signed-in AI
 // account, keeps a small registry, and runs a sub on request. https://github.com/PrimeNexes/SubHub · MIT
 //
 //   subhub list [--refresh]            the ready subs, what each is for, its limits and models (agents read this);
 //                                      --refresh also re-tests every sub, like check
 //   subhub check [sub…] [--json]       which subs actually work: free CLI checks (auth, rate limits), then one tiny test
-//                                      prompt per sub where those can't tell (costs a little usage; only check, install
-//                                      and list --refresh ever do this). ask learns it from every real run for free
+//                                      prompt per sub where those can't tell (costs a little usage; nothing else ever
+//                                      sends one, except list --refresh). ask learns it from every real run for free
 //   subhub usage [--json] [--refresh]  every account's limit windows (5h, weekly, per model group), used %, reset
 //                                      times, free parallel slots, and advice for the caller's own account
-//   subhub statusline                  Claude Code status line tap: records the session account's rate limits, then
-//                                      runs the user's own status line (connect claude installs it; --no-statusline skips)
+//   subhub tracking on|off             off by default. on: Claude Code's status line also records the session account's limits
+//                                      (subhub statusline, which then runs the user's own status line)
 //   subhub update [claude|codex|gemini|cursor|ollama|all] [--dry-run] [--force]
 //                                      update the agent CLIs with their own update command, then re-read model lists
 //                                      (skips a CLI with running jobs unless --force; never runs on its own)
-//   subhub models <sub>                every model that sub offers
-//   subhub ask [--bg] [--force] [--in <folder>] <sub> <model|default> [brief | --brief-file <file> | brief on stdin]
-//                                      (--force: try a sub known to be at its limit or out of credits anyway)
+//   subhub models <sub> [--json]       every model that sub offers
+//   subhub ask [--bg] [--force] [--in <folder>] <sub|auto> [model|default] [brief | --brief-file <file> | brief on stdin]
+//                                      (auto: the first ready sub, by your order and then by free usage;
+//                                      --force: try a sub known to be at its limit or out of credits anyway)
 //   subhub ask [--bg] --continue <job> [--model M] [brief]   a follow-up in the same sub conversation
 //   subhub jobs [--json] · subhub job <id> [--json] · subhub job tail <id> [n] · subhub job result <id>
 //   subhub job wait <id> [seconds] · subhub job stop <id>      every ask is a job in ~/.subhub/jobs/<id>/
 //   subhub status [--json] [--refresh] subs and their health, agents, found accounts, engine version drift
-//   subhub install [--no-rules] [--no-check]   put subhub on PATH, connect every installed agent, check the subs
-//   subhub connect|disconnect <agent|all> [--no-rules]   claude, codex, gemini (Antigravity), cursor
-//                                      (connect adds an always-on rule to the agent's global rules file; SUBHUB_NO_RULES=1 skips it)
+//   subhub install [--connect <agent,…|all>] [--check]   put subhub on PATH, find the accounts, update the connected agents
+//   subhub connect <agent…|all> [--ask] [--show]   offer SubHub's sub-agent in that agent: writes one sub-agent file in its own format
+//                                      (--ask: it keeps asking before each subhub command; --show: print the files, write nothing)
+//                                      agents: claude codex cursor gemini (Antigravity) opencode copilot gemini-cli grok droid
+//                                      qwen kiro kimi goose kilo devin auggie junie cline shared (Amp, Crush, Pi, Warp, Zed)
+//   subhub disconnect <agent…|all> · subhub uninstall   take it out again; ~/.subhub (sign-ins, settings, jobs) stays
 //   subhub signin <sub>                sign an existing account in again (interactive)
 //   subhub signin claude --new [--email you@x.com] [--sso] | signin codex --new | signin gemini --new
-//   subhub remove <sub> · subhub on|off <sub> · subhub config · subhub refresh · subhub version
+//   subhub on|off <sub> · subhub set <sub> use_for|model|notes [text] · subhub set order [sub…] · subhub set notes [text]
+//   subhub remove <sub> · subhub config · subhub refresh · subhub version
 //   subhub ollama [--model M] [task]   a local Ollama model as an agent that can use your other subs
 //
 // ask exit codes: 0 answer · 2 bad sub, model, folder or job · 3 loop guard · 4 empty answer · 6 that sub is you
@@ -41,7 +47,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.10.0-alpha";
+const VERSION = "0.11.0-alpha";
 const WIN = process.platform === "win32", MAC = process.platform === "darwin";
 const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
@@ -86,6 +92,16 @@ function which(name) {
     if (!dir) continue;
     for (const e of exts) { const f = path.join(dir, name + e); if (isFile(f)) return f; }
   }
+  return MAC ? bundled(name) : null;
+}
+/** The copy of a CLI that a desktop app carries (macOS), for people who only have the app. Not when HOME is moved, as tests do: the real CLI would then ask for a keychain that isn't there. */
+function bundled(name) {
+  const apps = process.env.SUBHUB_APPS || (HOME === os.userInfo().homedir ? "/Applications" : ""); if (!apps) return null;
+  if (name === "codex") return ["ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "Codex.app/Contents/Resources/codex"].map((f) => path.join(apps, f)).find(isFile) || null;
+  if (name !== "claude") return null;
+  const dir = path.join(HOME, "Library", "Application Support", "Claude", "claude-code"), sub = (d) => { try { return fs.readdirSync(d).map((f) => path.join(d, f)); } catch { return []; } };
+  const all = sub(dir).filter((v) => /^\d/.test(path.basename(v))).sort((a, b) => path.basename(b).localeCompare(path.basename(a), "en", { numeric: true }));
+  for (const v of all) for (const d of [v, ...sub(v)]) { const f = path.join(d, "claude.app", "Contents", "MacOS", "claude"); if (isFile(f)) return f; }
   return null;
 }
 const BINARY = { claude: "claude", codex: "codex", cursor: "cursor-agent", gemini: "agy", ollama: "ollama" };
@@ -282,7 +298,7 @@ const changedSignIn = (s) => s.provider === "codex" && s.state.slice(8) === s.em
 const sortSubs = (reg) => reg.subs.sort((a, b) => PROVIDERS.indexOf(a.provider) - PROVIDERS.indexOf(b.provider) || (+a.name.split("-").pop()) - (+b.name.split("-").pop()));
 
 async function refresh() {
-  const reg = loadReg(), ign = ignored();
+  const reg = loadReg(), ign = ignored(), were = reg.subs.map((s) => s.name);
   const accts = real(ACCOUNTS);
   // Forget managed folders that disappeared before checking for duplicate accounts.
   reg.subs = reg.subs.filter((s) => !(["gemini", "codex"].includes(s.provider) && s.dir && path.dirname(s.dir) === accts && !pexist(s.dir)));
@@ -314,7 +330,9 @@ async function refresh() {
       Object.assign(o, { email: where, label: "Ollama", state: "ok" });
     } else if (o) o.state = "stopped";
   }
-  for (const s of loadReg().subs) {   // health an ask recorded while this ran (the CLI checks above take seconds) wins
+  const now = loadReg().subs, gone = were.filter((n) => !now.some((s) => s.name === n));   // the CLI checks above take seconds: what changed meanwhile wins
+  reg.subs = reg.subs.filter((s) => !gone.includes(s.name)).concat(now.filter((s) => !were.includes(s.name) && !reg.subs.some((x) => x.name === s.name || (x.provider === s.provider && x.dir === s.dir))));
+  for (const s of now) {   // and so does the health an ask recorded
     const o = reg.subs.find((x) => x.name === s.name);
     if (o && s.health && (!o.health || s.health.checked > o.health.checked)) o.health = s.health;
   }
@@ -327,13 +345,16 @@ async function fresh(force) {
 }
 
 // ---------------------------------------------------------------- settings (~/.subhub/config.json)
-const cfg = () => readJSON(CFG) || { subs: {}, order: [] };
+/** What is wrong with the user's settings file, or "". */
+const cfgProblem = () => { const c = readJSON(CFG), t = c && typeof c === "object" && !Array.isArray(c) ? "" : (readText(CFG) || "").trim(); return t ? `${tilde(CFG)} isn't valid JSON, so SubHub can't read your settings (which subs are off, notes, order). Fix that file, or delete it to start over` : ""; };
+/** The user's settings. strict, for whatever acts on them or saves them: stops when the file can't be read, so nothing in it is lost. */
+function cfg(strict) { const bad = cfgProblem(); if (bad && strict) die(1, `${bad}. Nothing was changed.`); return (!bad && readJSON(CFG)) || { subs: {}, order: [] }; }
 function pref(name, key) { const v = cfg().subs?.[name]?.[key]; return key === "model" && v === "default" ? "" : (v ?? ""); }
 const isOn = (name) => cfg().subs?.[name]?.on !== false;
 const ranked = (reg) => [...new Set([...(cfg().order || []), ...reg.subs.map((s) => s.name)])].map((n) => reg.subs.find((s) => s.name === n)).filter(Boolean);
 
 // ---------------------------------------------------------------- health: which signed-in subs can actually do work
-// Learned from every real ask (free), and refreshed only by `subhub check`, `subhub list --refresh` and `subhub install`,
+// Learned from every real ask (free), and refreshed only by `subhub check`, `subhub list --refresh` and `subhub install --check`,
 // which run free CLI checks first and one tiny test prompt only where those can't prove the sub works.
 const HEALTH_WORDS = { working: "working", limit: "at its usage limit", nocredits: "out of credits or no plan", noauth: "not authorised for headless runs", failing: "failing", unknown: "unknown" };
 const RETRY = { limit: 3600000, failing: 1800000 };   // a limit with no reset time, or an unrecognised failure, counts as unknown again after this
@@ -591,7 +612,7 @@ function usageRank(a, b, now = Date.now()) {
 function hostAdvice(host, now = Date.now()) {
   if (!host) return { mode: "unknown", text: "" };
   const u = usageOf(host.name, now), who = `Your own account (${host.name}, ${host.email})`;
-  if (!u || u.left === null) return { mode: "unknown", text: `${who}: usage not known yet. ` + (host.provider === "codex" ? "Run subhub usage to refresh it." : "It shows up after your Claude Code status line runs once with SubHub connected (Claude Pro/Max only).") };
+  if (!u || u.left === null) return { mode: "unknown", text: `${who}: usage not known yet. ` + (host.provider === "codex" ? "Run subhub usage to refresh it." : "The user can record it with subhub tracking on (Claude Pro and Max).") };
   const five = u.five, week = u.wins.find((w) => w.id === "7d" && !w.group);
   if ((five && five.used >= 85) || (week && week.used >= 90)) {
     const w = five && five.used >= 85 ? five : week;
@@ -657,14 +678,19 @@ function statusTapState() {
 }
 /** The Claude config folders SubHub taps (status line): the default one and every Claude sub's own folder. */
 const tapDirs = () => [...new Set([path.join(HOME, ".claude"), ...(loadReg().subs || []).filter((s) => s.provider === "claude" && s.dir).map((s) => s.dir)].map(real))];
-const tapOff = () => cfg().statusline === false || /^(0|off|false|no)$/i.test(process.env.SUBHUB_STATUSLINE || "");
-/** Puts the tap in front of each folder's status line (keeping the user's command, run after it), or takes it out. */
+const tracking = () => cfg().statusline === true;
+function cmdTracking(v) {
+  if (v !== "on" && v !== "off") die(2, "say on or off: subhub tracking on");
+  const c = cfg(true); c.statusline = v === "on"; writeJSON(CFG, c); const done = statusTap(v === "on").map((d) => d.replace(HOME, "~"));
+  console.log(v === "on" && !done.length ? "Tracking is on, but SubHub couldn't set it up in any Claude Code folder yet." : v === "on" ? `Tracking is on: Claude Code's status line in ${done.join(", ")} also records that account's limits (Claude Pro and Max). Your own status line still shows.` : "Tracking is off: Claude Code has its own status line back.");
+}
+/** Puts the tap in front of each folder's status line (keeping the user's command, run after it), or takes it out. Returns the folders where it is, or was taken out. */
 function statusTap(on) {
   const state = readJSON(STATUS_TAP) || {}, done = [];
-  for (const dir of tapDirs()) {
+  for (const dir of new Set([...tapDirs(), ...(on ? [] : Object.keys(state))])) {
     if (!pexist(dir)) continue;
     const f = path.join(dir, "settings.json"), o = readSettings(f);
-    if (!o) { if (on || isTap(readText(f)?.replaceAll('\\"', '"'))) process.stderr.write(`  SubHub: ${f} isn't valid JSON, so its status line was left as it is. Fix the file, then run this again.\n`); continue; }
+    if (!o) { if (on || isTap(readText(f)?.replaceAll('\\"', '"'))) process.stderr.write(`  SubHub: ${tilde(f)} isn't valid JSON, so its status line was left as it is. Fix the file, then run this again.\n`); continue; }
     const cur = o.statusLine;
     if (on) {
       if (cur && isTap(cur.command)) { done.push(dir); continue; }
@@ -675,9 +701,10 @@ function statusTap(on) {
       if (state[dir]) o.statusLine = state[dir]; else delete o.statusLine;
       delete state[dir];
     }
-    writeSettings(f, o); done.push(dir);
+    if (!on && !Object.keys(o).length && !wasEmpty(f)) fs.rmSync(real(f)); else writeSettings(f, o);   // SubHub made this file
+    done.push(dir);
   }
-  writeJSON(STATUS_TAP, state);
+  if (Object.keys(state).length) writeJSON(STATUS_TAP, state); else fs.rmSync(STATUS_TAP, { force: true });
   return done;
 }
 
@@ -790,7 +817,7 @@ async function checkSubs(names = []) {
   const rows = await Promise.all((names.length ? reg.subs.filter((s) => names.includes(s.name)) : reg.subs).map(async (s) => {
     const row = { name: s.name, provider: s.provider, account: s.email, result: "", reason: "", resets: null, how: "not checked" };
     const skip = (result, reason) => Object.assign(row, { result, reason });
-    if (!names.includes(s.name) && !isOn(s.name)) return skip("off", "turned off by the user");
+    if (!isOn(s.name)) return skip("off", `turned off by the user (subhub on ${s.name})`);
     if (s.state === "signedout") return skip("signedout", `signed out (subhub signin ${s.name})`);
     if (s.state.startsWith("changed:")) return skip("changed", `${changedSignIn(s)} (subhub signin ${s.name})`);
     if (s.state === "stopped") return skip("stopped", "Ollama isn't running (SubHub never starts it)");
@@ -925,21 +952,37 @@ async function cmdUpdate(args) {
 }
 
 // ---------------------------------------------------------------- list / models / status
+/** Why a sub can't be used now, or "" when it's ready. */
+function whyNotReady(s, now = Date.now()) {
+  if (!isOn(s.name)) return "turned off";
+  if (s.state === "signedout") return "signed out";
+  if (s.state.startsWith("changed:")) return changedSignIn(s);
+  if (s.state === "stopped") return "Ollama isn't running";
+  const h = healthOf(s, now), age = h.checked ? now - h.checked : 0;
+  return usable(h) ? "" : `${healthLine(h)}${age > 3600000 ? `; seen ${ago(age)} ago` : ""}`;
+}
+/** Every sub, best first: the user's order, then free usage. */
+function inOrder(reg, now = Date.now()) {
+  const order = cfg().order || [], pos = (s) => (order.includes(s.name) ? order.indexOf(s.name) : order.length);
+  return ranked(reg).sort((a, b) => pos(a) - pos(b) || usageRank(a, b, now));
+}
+/** What `ask auto` runs on: the first ready sub that isn't the account of any agent this runs in, with usage left and a free slot if any has them. A text-only Ollama model can't do an agent's work. */
+function pickSub(reg, now = Date.now()) {
+  const run = runningJobs(), local = readJSON(path.join(CACHE, "ollama-models.json")) || [];
+  const able = inOrder(reg, now).filter((s) => !whyNotReady(s, now) && !isCaller(s) && !isCaller(s, process.env, false) && (s.provider !== "ollama" || local.find((m) => m.name === ollamaDefault(reg))?.caps?.includes("tools")));
+  return able.find((s) => slots(usageOf(s.name, now), run[s.name] || 0) > 0) || able.find((s) => usageOf(s.name, now)?.left !== 0) || able[0] || null;
+}
 async function cmdList(force) {
   if (force) await checkSubs();   // --refresh: also re-tests every sub (free checks, then a tiny test prompt where needed)
-  const reg = await fresh(false); const out = [], now = Date.now();
-  out.push("# Your subs (from SubHub)", "", "Run one with `subhub ask <sub> <model|default>` and the brief (see the subhub skill). Never pick the account you are running as.", "",
+  const reg = await fresh(false); const out = [], now = Date.now(); if (cfgProblem()) out.push(`Warning: ${cfgProblem()}. Until then subhub ask refuses to run.`, "");
+  out.push("# Your subs (from SubHub)", "", "Run one with `subhub ask <sub|auto> <model|default>` and the brief (auto: SubHub picks). Never pick the account you are running as.", "",
     "| Sub | Account | Use it for | Can do, and limits |", "|---|---|---|---|");
   const ready = [], off = [], waiting = [], stale = [];
-  const order = cfg().order || [], pos = (s) => (order.includes(s.name) ? order.indexOf(s.name) : order.length);
-  for (const s of ranked(reg).sort((a, b) => pos(a) - pos(b) || usageRank(a, b, now))) {
+  for (const s of inOrder(reg, now)) {
     if (!isOn(s.name)) { off.push(s.name); continue; }
-    if (s.state === "signedout") { waiting.push(`${s.name} (signed out)`); continue; }
-    if (s.state.startsWith("changed:")) { waiting.push(`${s.name} (${changedSignIn(s)})`); continue; }
-    if (s.state === "stopped") { waiting.push(`${s.name} (Ollama isn't running)`); continue; }
-    if (s.provider === "codex" && isCaller(s)) continue;
+    if (s.state === "ok" && isCaller(s) && s.provider !== "claude") continue;
+    const why = whyNotReady(s, now); if (why) { waiting.push(`${s.name} (${why})`); continue; }
     const h = healthOf(s, now), age = h.checked ? now - h.checked : 0;
-    if (!usable(h)) { waiting.push(`${s.name} (${healthLine(h)}${age > 3600000 ? `; seen ${ago(age)} ago` : ""})`); continue; }
     if (h.state === "working" && age > 3 * 86400000) stale.push(`${s.name} ${ago(age)} ago`);
     out.push(`| ${s.name} | ${s.email}, ${s.label} | ${pref(s.name, "use_for") || USE_FOR[s.provider]} | ${LIMITS[s.provider]} |`); ready.push(s);
   }
@@ -959,10 +1002,11 @@ async function cmdList(force) {
   out.push(...planLines(reg, ready, now));
   console.log(out.join("\n"));
 }
-async function cmdModels(name) {
+async function cmdModels(name, json) {
   if (!name) die(2, "name a sub, for example: subhub models gemini-1");
   const s = (await fresh()).subs.find((x) => x.name === name) || die(2, `no sub named '${name}'. subhub list shows them.`);
-  console.log([`# ${name} models`, "", ...models(s, false)].join("\n"));
+  if (json) return emit(JSON.stringify(models(s, false).map((l) => l.match(/^- `'?([^`']+)'?`: (.*)$/)).filter(Boolean).map((m) => ({ id: m[1], about: m[2] }))));
+  emit([`# ${name} models`, "", ...models(s, false)].join("\n"));
 }
 
 // Claude organizations named in account records on this computer that no folder is signed in to.
@@ -984,15 +1028,16 @@ function found(reg) {
   return [...out.values()];
 }
 async function cmdStatus(args) {
-  const reg = await fresh(args.includes("--refresh"));
-  const agents = AGENTS.map((a) => ({ id: a, name: AGENT_NAME[a], installed: !!binFor(a), connected: agentOn(a), rules: !!rulesIn(a), rulesFile: rulesIn(a) || RULE_FILES[a]()[0] || null }));
-  const f = found(reg), h = hookCfg(), hook = { on: h.on, types: h.types, loaded: claudePlugin() }, eng = engines();
+  const reg = args.includes("--cached") && loadReg().subs.length ? loadReg() : await fresh(args.includes("--refresh"));   // --cached: as last seen, at once (the Mac app's first look)
+  const f = found(reg), eng = engines(), last = {};
+  for (const j of ls(JOBS).map(jget)) if (j?.from && !j.probe && !(last[j.from]?.started > j.started)) last[j.from] = { job: j.id, sub: j.sub, started: j.started, state: j.state };
+  const agents = HARNESSES.map((h) => ({ ...look(h), last: last[h.id] || null }));
   const now = Date.now(), host = reg.subs.find((s) => isCaller(s)), tap = statusTapState();
   if (args.includes("--json")) {
-    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name),
+    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name), use_for: pref(s.name, "use_for"), use_for_default: USE_FOR[s.provider], model: pref(s.name, "model"), notes: pref(s.name, "notes"),
       health: { state: hh.state, reason: hh.reason || "", checked: hh.checked || null, resets: hh.resets || null, via: s.health?.via || null, usable: usable(hh) },
       usage: u ? { windows: u.wins.map((w) => ({ id: w.id, label: w.label, group: w.group, used: w.used, resets: w.resets })), left: u.left, seen: u.seen || null, via: u.via || null, text: usageText(u, now) } : null }; }),
-      agents, hook, found: f, advice: hostAdvice(host, now), statusline: tap }));
+      agents, found: f, advice: hostAdvice(host, now), statusline: { wanted: tracking(), ...tap }, order: inOrder(reg, now).map((s) => s.name), ordered: !!cfg().order?.length, notes: typeof cfg().notes === "string" ? cfg().notes : "" }));
     return;
   }
   for (const w of eng.drift) console.log(`Warning: ${w}`);
@@ -1002,9 +1047,14 @@ async function cmdStatus(args) {
     console.log(`  ${s.name.padEnd(10)} ${s.email.padEnd(28)} ${s.label.padEnd(26)} ${isOn(s.name) ? s.state : "off"}${s.state === "ok" ? `, ${hh.state === "unknown" && !hh.reason ? "not checked yet" : healthLine(hh) + seen}` : ""}`);
     const u = usageOf(s.name, now); if (u?.wins.length) console.log(`  ${"".padEnd(10)} usage: ${usageText(u, now)}`);
   }
-  console.log(`Usage from Claude Code's status line: ${tap.on.length ? `on in ${tap.on.join(", ")}` : "off"}${tap.off.length ? `; not in ${tap.off.join(", ")} (subhub connect claude)` : ""}`);
-  console.log("Agents:"); for (const a of agents) console.log(`  ${a.name.padEnd(12)} ${!a.installed ? "not installed" : a.connected ? "connected" : `not connected (subhub connect ${a.id})`}${a.rules ? `, always-on rule in ${a.rulesFile}` : ""}`);
-  console.log(`Claude Code redirect hook: ${hook.on ? "on" : "off"} (${hook.types.map((t) => t || "no type").join(", ") || "no types"} → ${RELAY}; "hook": ${!hook.on} in ${CFG} or SUBHUB_HOOK=${hook.on ? 0 : 1} turns it ${hook.on ? "off" : "on"})${hook.loaded ? "" : ". The relay agent and the hook load only with the plugin installed through Claude Code's plugin manager, which it isn't"}`);
+  if (tracking()) console.log(`Usage tracking through Claude Code's status line: ${tap.on.length ? `on in ${tap.on.join(", ")}` : "on, but not in place"}${tap.off.length ? `; not in ${tap.off.join(", ")} (subhub tracking on)` : ""}`);
+  console.log("Agents that can start SubHub's sub-agent:");
+  const here = agents.filter((a) => a.installed || a.connected), wide = Math.max(0, ...here.map((a) => a.name.length)) + 2;
+  for (const a of here) {
+    console.log(`  ${a.name.padEnd(wide)}${a.state === "off" ? `not connected (subhub connect ${a.id})` : `connected${a.state === "update" ? `, needs an update (subhub connect ${a.id})` : ""}${{ asks: ", asks before each subhub command", user: ", may ask before each subhub command" }[a.runs] || ""}${a.last ? `, last used ${ago(now - a.last.started)} ago` : ""}`}`);
+    if (a.message) console.log(`  ${"".padEnd(wide)}${a.message}`);
+  }
+  if (!here.length) console.log("  none found on this computer");
   if (f.length) { console.log("Found, not signed in (subhub signin claude --new --email <email>):"); for (const x of f) console.log(`  ${x.email} · ${["team", "enterprise"].includes(x.type) ? "Team " + x.orgName : "Personal"}`); }
 }
 
@@ -1013,13 +1063,15 @@ const CALLER_VARS = ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE", "CLAUD
   "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
   "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH", "CLAUDE_CODE_SDK_HAS_SESSIONS_OAUTH_REFRESH", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
-  "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_CREDS_FILE"];
+  "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_CREDS_FILE", "CURSOR_AGENT", "ANTIGRAVITY_AGENT"];
 /** Whether a sub is the account the calling session runs as (from that session's environment): why, or "". */
 function isCaller(s, env = process.env, inClaude = !!env.CLAUDECODE) {
   if (s.provider === "codex" && !inClaude && (env.CODEX_THREAD_ID || env.CODEX_SESSION_ID)) {
     const home = env.CODEX_HOME || defaultCodex;
     if (real(home) === real(s.dir || defaultCodex) || sameAccount(s, codexWho(home))) return "the Codex account you're running as";
   }
+  if (!inClaude && s.provider === "cursor" && env.CURSOR_AGENT) return "the Cursor account you're running as";
+  if (!inClaude && s.provider === "gemini" && !s.dir && env.ANTIGRAVITY_AGENT) return "the Antigravity account you're running as";
   if (s.provider !== "claude") return "";
   const caller = env.CLAUDE_CODE_USER_EMAIL ? `${env.CLAUDE_CODE_USER_EMAIL.toLowerCase()}|${env.CLAUDE_CODE_ORGANIZATION_UUID || ""}` : "";
   if (caller && caller === `${s.email}|${s.org}`) return "the account you're running as";
@@ -1036,8 +1088,10 @@ function gitSnap(cwd) {
 const FOREGROUND = "Run every command in the foreground and wait for it to finish. Never start background tasks, background agents or processes that keep running (servers, watchers): nobody collects them in a headless run, and the run would hang.";
 const IDLE = 900;   // default SUBHUB_IDLE: longer than one long command (Claude's Bash tool caps a command at 10 minutes)
 
+/** Records what an ask just found out about a sign-in, so the next `ask auto` picks another sub. */
+function notSignedIn(name, who) { const reg = loadReg(), s = reg.subs.find((x) => x.name === name); if (s) { s.state = who ? `changed:${who.email}` : "signedout"; saveReg(reg); } }
 async function cmdAsk(argv) {
-  const args = [...argv], opt = {};
+  cfg(true); const args = [...argv], opt = {};
   for (const f of ["--in", "--brief-file", "--continue", "--model"]) { const i = args.indexOf(f); if (i >= 0) { opt[f] = args[i + 1]; args.splice(i, 2); } }
   const bg = args.indexOf("--bg"); if (bg >= 0) args.splice(bg, 1);
   const fi = args.indexOf("--force"), force = fi >= 0; if (force) args.splice(fi, 1);
@@ -1046,11 +1100,13 @@ async function cmdAsk(argv) {
     parent = jload(opt["--continue"]) || die(2, `no job '${opt["--continue"]}'. subhub jobs lists them.`);
     const w = whyNot(parent); if (w) die(11, `job ${parent.id} can't be continued: ${w}.`);
     try { process.chdir(parent.folder); } catch { die(2, `can't open the folder '${parent.folder}' that job ${parent.id} ran in.`); }
-    [name, model, task = ""] = [parent.sub, opt["--model"] || parent.model, args[0]];
+    [name, model, task = ""] = [parent.sub, opt["--model"] || parent.model, args[0]]; args.unshift(name, model);
   } else {
     if (opt["--in"]) { try { process.chdir(expand(opt["--in"])); } catch { die(2, `can't open the folder '${opt["--in"]}'.`); } }
     [name, model = "default", task = ""] = args; if (opt["--model"]) model = opt["--model"];
+    if (!name) die(2, "name a sub, or auto to let SubHub pick a ready one: subhub ask auto default '<brief>'");
   }
+  if (args.length > 3) die(2, `the brief must be one quoted argument, but there is more after it: ${clip(args.slice(3).join(" "), 60)}. Nothing was started. Quote all of it, or send it on stdin or with --brief-file.`);
   if (!task) task = opt["--brief-file"] ? fs.readFileSync(expand(opt["--brief-file"]), "utf8") : readStdin();
   // Claude Code and Codex sessions identify themselves through their environment (isCaller).
   let env = { ...process.env };
@@ -1059,8 +1115,10 @@ async function cmdAsk(argv) {
   const max = +env.SUBHUB_MAX_DEPTH || 1, depth = +env.SUBHUB_DEPTH || 0;
   if (depth >= max) die(3, `loop guard: depth ${max} reached`);
   env.SUBHUB_DEPTH = String(depth + 1);
-  let reg = loadReg(), s = reg.subs.find((x) => x.name === name);
-  if (!s) { reg = await refresh(); s = reg.subs.find((x) => x.name === name); }
+  let reg = loadReg();
+  if (name === "auto") { reg = await fresh(); const p = pickSub(reg); if (!p) die(7, `no sub is ready${reg.subs.length ? ": " + reg.subs.map((x) => `${x.name} (${isCaller(x) || isCaller(x, process.env, false) ? "your own account" : whyNotReady(x) || "not ready"})`).join(", ") : ". No account is signed in yet"}. subhub status shows more.`); name = p.name; }
+  let s = reg.subs.find((x) => x.name === name);
+  if (s?.state !== "ok") { reg = await refresh(); s = reg.subs.find((x) => x.name === name); }   // never refuse on an old look: the user may just have signed in, or started Ollama
   if (!s) die(2, `unknown sub '${name}'. subhub list shows them.`);
   if (!isOn(name)) die(8, `${name} is turned off.`);
   if (s.state === "signedout") die(7, `${name} is signed out. Sign it in with: subhub signin ${name}`);
@@ -1084,7 +1142,7 @@ async function cmdAsk(argv) {
   const idle = env.SUBHUB_IDLE !== undefined && env.SUBHUB_IDLE !== "" ? Math.max(0, +env.SUBHUB_IDLE || 0) : IDLE;
   const job = { id: "", sub: name, provider: s.provider, model, folder: cwd, started: Date.now(), state: "running", code: null, pid: null,
     session: parent?.session || null, resume: parent?.session || null, parent: parent?.id || null,
-    title: clip(task.split("\n").find((l) => l.trim()) || "(carry on)", 70), timeout: +env.SUBHUB_TIMEOUT || 1800, idle, bg: bg >= 0, ...(isProbe ? { probe: true } : {}) };
+    title: clip(task.split("\n").find((l) => l.trim()) || "(carry on)", 70), timeout: +env.SUBHUB_TIMEOUT || 1800, idle, bg: bg >= 0, from: callerHarness(), ...(isProbe ? { probe: true } : {}) };
   if (s.provider === "ollama") {
     if (model === "default") model = ollamaDefault(reg);
     if (!model) die(7, "Ollama has no models. Pull one yourself (ollama pull <model>); SubHub never downloads models.");
@@ -1096,11 +1154,11 @@ async function cmdAsk(argv) {
     const bin = binFor(s.provider) || die(127, `${name}'s CLI isn't installed.`);
     const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
-      const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`);
+      const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`); }
       env = envFor("claude", s.dir, env); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";   // documented: no background commands or agents for a headless sub
     } else if (s.provider === "codex") {
-      if (!sameAccount(s, codexWho(s.dir || defaultCodex))) die(10, `${name}'s Codex sign-in changed. Sign in again with: subhub signin ${name}`);
+      const w = codexWho(s.dir || defaultCodex); if (!sameAccount(s, w)) { notSignedIn(name, w); die(10, `${name}'s Codex sign-in changed. Sign in again with: subhub signin ${name}`); }
       env = envFor("codex", s.dir, env);
     }
     else if (s.provider === "gemini") { env = envFor("gemini", s.dir, env); if (s.dir) job.dir = s.dir; }   // a folder account: its own folder and file-based sign-in
@@ -1114,7 +1172,7 @@ async function cmdAsk(argv) {
   fs.writeFileSync(jf(job.id, "brief.txt"), brief); writeJSON(jf(job.id), job);
   if (job.bg) {   // a detached runner (this file again) does the work and outlives the caller
     spawn(process.execPath, [SELF, "_run", job.id], { cwd, env, detached: true, stdio: "ignore", windowsHide: true }).unref();
-    console.log(`SubHub: started job ${job.id} (${name}, model ${job.model}) in ${cwd}.\nCollect it: subhub job wait ${job.id} 600 · progress: subhub job ${job.id} · stop: subhub job stop ${job.id}`);
+    console.log(`SubHub: started job ${job.id} (${name}, model ${job.model}) in ${cwd}.${process.stdout.isTTY ? `\nCollect it: subhub job wait ${job.id} · progress: subhub job ${job.id} · stop: subhub job stop ${job.id}` : ""}`);
     process.exit(0);
   }
   process.stderr.write(`SubHub: job ${job.id} (progress: subhub job ${job.id})\n`);
@@ -1194,13 +1252,13 @@ function failNote(j) {
   const tail = jtext(j.id, "progress.log").trim().split("\n").slice(-5).join("\n");
   return `SubHub: ${head} (job ${j.id}). ${how}\nLast progress lines:\n${tail}\n`;
 }
-function describe(j, n = 5) {
+function describe(j, n = 5, waited = false) {
   const now = Date.now(), prog = jtext(j.id, "progress.log").trimEnd().split("\n").filter(Boolean), w = whyNot(j);
   const out = [`Job ${j.id}: ${j.state === "running" || j.state === "done" ? j.state : `${j.state} (exit ${j.code})`} · ${j.sub}, model ${j.model} · in ${j.folder}`,
     `Started ${new Date(j.started).toLocaleString()} · ${j.state === "running" ? "running for" : "ran for"} ${ago((j.ended || now) - j.started)} · last activity ${ago(now - (j.active || j.started))} ago`];
   if (j.parent) out.push(`Follow-up to job ${j.parent}.`);
   if (j.note) out.push(j.note);
-  if (j.state === "running") out.push(`Wait: subhub job wait ${j.id} 600 · stop: subhub job stop ${j.id} · ${j.session || j.provider === "ollama" ? "can be continued once it ends" : "no session id yet"}`);
+  if (j.state === "running") out.push(waited ? "Still running: run the same command again." : `Wait: subhub job wait ${j.id} · stop: subhub job stop ${j.id} · ${j.session || j.provider === "ollama" ? "can be continued once it ends" : "no session id yet"}`);
   else out.push(`Answer: subhub job result ${j.id} · ${w ? `can't be continued: ${w}` : `continue: subhub ask --continue ${j.id} "<follow-up>"`}`);
   out.push(prog.length ? "Last progress:" : "No progress yet.", ...prog.slice(-n).map((l) => "  " + l));
   return out.join("\n");
@@ -1408,7 +1466,7 @@ async function cmdJob(args) {
   else if (verb === "wait") {
     const until = Date.now() + (args[2] === undefined ? 600 : Math.max(0, +args[2] || 0)) * 1000;
     while (j.state === "running" && Date.now() < until) { await sleep(Math.min(1000, Math.max(50, until - Date.now()))); j = jload(id); }
-    if (j.state === "running") { console.log(describe(j)); process.exit(14); }
+    if (j.state === "running") { console.log(describe(j, 5, true)); process.exit(14); }
     result();
   } else {
     if (j.state !== "running") { console.log(`Job ${id} isn't running (${j.state}).`); return; }
@@ -1563,20 +1621,169 @@ async function cmdOllama(argv) {
   for await (const line of rl) { if (line.trim()) { const r = await ollamaAgent(model, line, true, history); history = r.history; console.log(r.answer); } rl.prompt(); }
 }
 
-// ---------------------------------------------------------------- agents: Claude Code, Codex, Antigravity, Cursor
-const AGENTS = ["claude", "codex", "gemini", "cursor"];
-const AGENT_NAME = { claude: "Claude Code", codex: "Codex", gemini: "Antigravity", cursor: "Cursor" };
-const codexHome = () => process.env.CODEX_HOME || path.join(HOME, ".codex");
-const SKILL_DIR = { codex: () => path.join(codexHome(), "skills", "subhub"), gemini: () => path.join(HOME, ".gemini", "config", "skills", "subhub"), cursor: () => path.join(HOME, ".cursor", "skills", "subhub") };
+// ---------------------------------------------------------------- harnesses: the AI apps that can start SubHub's sub-agent
+// SubHub provides, it doesn't take over. Connecting a harness writes one sub-agent called `subhub`, in that harness's own format and
+// folder, so its model and its user find it next to the built-in ones. The harness starts it, or it does nothing: no hooks, nothing
+// written into CLAUDE.md or AGENTS.md, no wrapped commands. Every file carries a "Written by SubHub" line, and disconnect removes them.
+//
+// id, name    what `subhub connect` takes and what people see
+// bins, seen  commands and folders that mean it's on this computer (apps don't put a command on PATH)
+// agent       its sub-agent file; fmt: md (default), toml or json; head: that harness's own fields
+// skills      its skills folder, for the harnesses SubHub also gives its two skills
+// brief       how to hand over the brief: heredoc, or one quoted argument where an allow rule stops matching at a heredoc
+// wait, how   seconds per `job wait`, from its shell limits, and how to ask its shell tool for that long; tries: at most this many
+// perm        what lets it run subhub without asking: rules in its own settings file, a rules file of ours, or a field in the agent
+//             file; hint: what the user can add where SubHub won't write (their own config, in a format it can't edit safely)
+// me          whether a command was run by it, from the environment
+const at = (...p) => path.join(HOME, ...p), codexHome = () => process.env.CODEX_HOME || at(".codex");
 const launcher = () => path.join(BIN, WIN ? "subhub.cmd" : "subhub");
-const RULES = () => ["subhub", launcher()];
-/** Claude Code has SubHub through its plugin manager (so the relay agent and the redirect hook load), not only the skills-folder copy. */
-const claudePlugin = () => JSON.stringify(readJSON(path.join(HOME, ".claude", "plugins", "installed_plugins.json")) || "").includes('"subhub@');
-function agentOn(a) {
-  if (a === "claude") return claudePlugin() || pexist(path.join(HOME, ".claude", "skills", "subhub", "bin", "subhub.mjs"));
-  if (a === "codex") return pexist(path.join(codexHome(), "plugins", "cache", "subhub")) || pexist(path.join(SKILL_DIR.codex(), "SKILL.md"));
-  if (a === "gemini") return pexist(path.join(HOME, ".gemini", "config", "plugins", "subhub")) || pexist(path.join(SKILL_DIR.gemini(), "SKILL.md"));
-  return pexist(path.join(SKILL_DIR.cursor(), "SKILL.md"));
+/** What a sub-agent file calls: the full path, because an app's shell often has no ~/.local/bin on PATH. */
+const CALL = WIN || /[^\w./-]/.test(launcher()) ? "subhub" : launcher();
+const CALLS = [...new Set(["subhub", CALL])], VERBS = ["list", "ask", "job"];   // all a sub-agent needs: never update, install or signin
+const XDG = process.env.XDG_CONFIG_HOME || at(".config"), ROAMING = process.env.APPDATA || at("AppData", "Roaming");
+const each = (f) => CALLS.flatMap((c) => VERBS.map((v) => f(`${c} ${v}`)));
+const WIDE = [...new Set([...CALLS, launcher()])];   // what 0.10.0-alpha and older allowed: every subhub command
+const shellMap = (ask) => `  bash:\n    "*": deny\n${each((c) => `    ${JSON.stringify(c + " *")}: ${ask ? "ask" : "allow"}\n`).join("")}`;
+const HARNESSES = [
+  { id: "claude", name: "Claude Code", bins: ["claude"], seen: [at(".claude"), at("Library", "Application Support", "Claude", "claude-code")],
+    agent: at(".claude", "agents", "subhub.md"), head: "tools: Bash\nmodel: haiku\nmaxTurns: 24\nomitClaudeMd: true\n", skills: at(".claude", "skills"),
+    brief: "heredoc", wait: 150, how: "with the Bash tool's timeout set to 180000",   // it moves a sub-agent's command to the background after 180 seconds
+    perm: { json: at(".claude", "settings.json"), rules: each((c) => `Bash(${c} *)`), old: [...WIDE.map((c) => `Bash(${c} *)`), "Skill(subhub:subhub)"] }, me: (e) => !!e.CLAUDECODE },
+  { id: "codex", name: "Codex", bins: ["codex"], seen: [codexHome()], agent: path.join(codexHome(), "agents", "subhub.toml"), fmt: "toml", skills: path.join(codexHome(), "skills"),
+    wait: 540, how: "and keep polling that same command with empty input until it exits",
+    // Codex runs a command outside its sandbox, with the network, only when a rule allows all of it. One bad rules file drops every rule the user has.
+    perm: { file: { path: path.join(codexHome(), "rules", "subhub.rules"), get text() { return stamp( `# ${MARK}\nprefix_rule(pattern = [${JSON.stringify(CALLS)}, ${JSON.stringify([...VERBS, "models", "usage"])}], decision = "allow")\n`); } } },
+    me: (e) => !!(e.CODEX_THREAD_ID || e.CODEX_SESSION_ID) },
+  { id: "cursor", name: "Cursor", bins: ["cursor-agent"], seen: [at(".cursor")], agent: at(".cursor", "agents", "subhub.md"), skills: at(".cursor", "skills"), wait: 100,
+    perm: { json: at(".cursor", "cli-config.json"), rules: CALLS.map((c) => `Shell(${c})`), old: WIDE.filter((c) => !CALLS.includes(c)).map((c) => `Shell(${c})`) }, note: "The cursor-agent command doesn't read personal sub-agents: there, the subhub skill does the same. The permission is for that command; the Cursor app has its own setting.", me: (e) => !!e.CURSOR_AGENT },
+  { id: "gemini", name: "Antigravity", bins: ["agy"], seen: [at(".gemini", "config"), at(".gemini", "antigravity-cli")], agent: at(".gemini", "config", "agents", "subhub.md"), skills: at(".gemini", "config", "skills"),
+    head: "tools:\n  - run_command\n  - manage_task\n  - send_message\nsubagent: true\nmainAgent: false\nmodel: flash\n", wait: 240, reply: "Send back to the agent that started you", outside: true, note: "The permission is for the agy command; the Antigravity app has its own setting.",
+    perm: { json: at(".gemini", "antigravity-cli", "settings.json"), rules: each((c) => `command(${c})`), old: WIDE.map((c) => `command(${c})`) }, me: (e) => !!e.ANTIGRAVITY_AGENT },
+  { id: "opencode", name: "OpenCode", bins: ["opencode"], seen: [process.env.OPENCODE_CONFIG_DIR || path.join(XDG, "opencode")], agent: path.join(process.env.OPENCODE_CONFIG_DIR || path.join(XDG, "opencode"), "agents", "subhub.md"),
+    unnamed: true, head: (ask) => `mode: subagent\npermission:\n  edit: deny\n  task: deny\n${shellMap(ask)}`, brief: "heredoc", wait: 540, how: "with a shell timeout of 600000", perm: { inline: true }, me: (e) => !!e.OPENCODE && !e.KILO_PID },
+  { id: "copilot", name: "GitHub Copilot", bins: ["copilot"], seen: [process.env.COPILOT_HOME || at(".copilot")], agent: path.join(process.env.COPILOT_HOME || at(".copilot"), "agents", "subhub.agent.md"), head: 'tools: ["execute"]\n',
+    wait: 240, how: "with the longest first wait the shell tool offers (use a short one for the other commands)", note: "One file serves Copilot CLI and Copilot in VS Code.",
+    hint: `Start it with: copilot --allow-tool='shell(${CALL}:*)'`, me: (e) => !!e.COPILOT_CLI || e.AI_AGENT === "github_copilot_vscode_agent" },
+  { id: "gemini-cli", name: "Gemini CLI", bins: ["gemini"], seen: [], agent: path.join(process.env.GEMINI_CLI_HOME || HOME, ".gemini", "agents", "subhub.md"), narrow: true,   // its own prompt sends work to any sub-agent that loosely fits
+    head: "kind: local\ntools:\n  - run_shell_command\nmax_turns: 30\ntimeout_mins: 60\n", wait: 240,   // it stops a command that prints nothing for 300 seconds
+    perm: { file: { path: path.join(process.env.GEMINI_CLI_HOME || HOME, ".gemini", "policies", "subhub.toml"), get text() { return stamp(`# ${MARK}\n` + each((c) => `[[rule]]\ntoolName = "run_shell_command"\ncommandPrefix = ${JSON.stringify(c)}\ndecision = "allow"\npriority = 100\n`).join("\n")); } } }, me: (e) => !!e.GEMINI_CLI },
+  { id: "grok", name: "Grok Build", bins: ["grok"], seen: [process.env.GROK_HOME || at(".grok")], agent: path.join(process.env.GROK_HOME || at(".grok"), "agents", "subhub.md"), wait: 100, how: "and collect its result if it moves to the background",
+    hint: `In ~/.grok/config.toml, under [permission]: allow = ["Bash(${CALL} *)"]`, me: (e) => e.GROK_AGENT === "1" },
+  { id: "droid", name: "Factory Droid", bins: ["droid"], seen: [at(".factory")], agent: at(".factory", "droids", "subhub.md"), head: 'model: inherit\ntools: ["Execute"]\nmcpServers: []\n', wait: 100,
+    note: "Until you add its permission rule, Droid refuses the sub-agent's commands. `droid rules check` tells you whether the rule is right.",
+    hint: `In ~/.factory/settings.json (add the rule to permissionRules if you have some): ${JSON.stringify({ permissionRules: { version: 1, rules: [{ id: "user/subhub", decision: "allow", match: { prefix: [CALL, VERBS] }, tests: { match: [`${CALL} list`], noMatch: ["git status"] } }] } })}` },
+  { id: "qwen", name: "Qwen Code", bins: ["qwen"], seen: [process.env.QWEN_HOME || at(".qwen")], agent: path.join(process.env.QWEN_HOME || at(".qwen"), "agents", "subhub.md"), head: "tools:\n  - run_shell_command\napprovalMode: bubble\n",
+    wait: 540, how: "with the shell tool's timeout set to 600000", perm: { json: path.join(process.env.QWEN_HOME || at(".qwen"), "settings.json"), rules: each((c) => `Bash(${c} *)`) }, me: (e) => !!e.QWEN_CODE },
+  { id: "kiro", name: "Kiro", bins: ["kiro-cli"], seen: [process.env.KIRO_HOME || at(".kiro")], agent: path.join(process.env.KIRO_HOME || at(".kiro"), "agents", "subhub.json"), fmt: "json", wait: 100,
+    more: (ask) => ({ tools: ["shell"], includeMcpJson: false, ...(ask ? {} : { toolsSettings: { shell: { allowedCommands: each((c) => c.replace(/\./g, "\\.") + "( .*)?") } },   // for its older V2; permissions for V3
+      permissions: { rules: [{ capability: "shell", match: each((c) => c + " *"), effect: "allow" }] } }) }), perm: { inline: true, user: true },
+    hint: `In ~/.kiro/settings/permissions.yaml, allow the shell capability for "${CALL} *" and the subagent capability for "subhub".` },
+  { id: "kimi", name: "Kimi Code", bins: [], seen: [process.env.KIMI_CODE_HOME || at(".kimi-code")], agent: path.join(process.env.KIMI_CODE_HOME || at(".kimi-code"), "agents", "subhub.md"), head: "tools:\n  - Bash\n", wait: 280, how: "with the Bash timeout set to 300 seconds",
+    note: "Kimi asks the first time it runs subhub in a session. Its own rules can't allow just subhub." },
+  { id: "goose", name: "Goose", bins: [], seen: [path.join(XDG, "goose"), path.join(ROAMING, "Block", "goose")], agent: at(".goose", "agents", "subhub.md"), brief: "heredoc", wait: 120, tries: 2, me: (e) => e.AGENT === "goose" },   // it gives a sub-agent 5 minutes
+  { id: "kilo", name: "Kilo Code", bins: ["kilo", "kilocode"], seen: [process.env.KILO_CONFIG_DIR || path.join(XDG, "kilo")], agent: path.join(process.env.KILO_CONFIG_DIR || path.join(XDG, "kilo"), "agents", "subhub.md"),
+    unnamed: true, head: (ask) => `mode: subagent\npermission:\n  edit: deny\n${shellMap(ask)}`, brief: "heredoc", wait: 540, how: "with the bash timeout set to 600000", perm: { inline: true }, me: (e) => !!e.KILO_PID },
+  { id: "devin", name: "Devin", bins: ["devin"], seen: [WIN ? path.join(ROAMING, "devin") : path.join(XDG, "devin")], agent: path.join(WIN ? ROAMING : XDG, "devin", "agents", "subhub.md"), head: "allowed-tools:\n  - exec\n", wait: 60,
+    hint: `In its config.json, under permissions.allow: "Exec(${CALL})"`, me: (e) => /^devin_/.test(e.AI_AGENT || "") },
+  { id: "auggie", name: "Auggie", bins: ["auggie"], seen: [at(".augment")], agent: at(".augment", "agents", "subhub.md"), head: "tools:\n  - bash\n", wait: 60,
+    hint: `In ~/.augment/settings.json, under toolPermissions: {"toolName":"bash","shellInputRegex":"^${CALL} ","permission":{"type":"allow"}}` },
+  { id: "junie", name: "Junie", bins: ["junie"], seen: [at(".junie")], agent: at(".junie", "agents", "subhub.md"), head: 'tools: ["Bash"]\nallowPromptArgument: true\n', wait: 60,
+    hint: `In ~/.junie/allowlist.json, under rules.executables.rules: {"prefix":"${CALL}","action":"allow"}` },
+  { id: "cline", name: "Cline", bins: ["cline"], seen: [process.env.CLINE_DIR || at(".cline")], agent: path.join(process.env.CLINE_DIR || at(".cline"), "agents", "subhub.yaml"), head: "tools: run_commands\n", wait: 20, tries: 9 },   // 30 seconds a command, 5 minutes in all
+  // These can't take a sub-agent from the user. They all read the shared skills folder, so there the skill does the job.
+  { id: "shared", name: "Amp, Crush, Pi, Warp and Zed", bins: ["amp", "crush"], seen: [path.join(XDG, "amp"), path.join(XDG, "crush"), path.join(XDG, "zed"), at(".pi"), at(".warp")], skills: at(".agents", "skills"), only: ["subhub"],
+    note: "These have no sub-agents you can add, so they get the subhub skill in ~/.agents/skills. Some other agents read that folder too.", me: (e) => ["crush", "pi"].includes(e.AI_AGENT) || e.AGENT === "crush" },
+];
+const ALIAS = { antigravity: "gemini", "claude-code": "claude", vscode: "copilot", "vs-code": "copilot", windsurf: "devin", amp: "shared", crush: "shared", pi: "shared", warp: "shared", zed: "shared" };
+const harness = (id) => HARNESSES.find((h) => h.id === (ALIAS[id] || id));
+const present = (h) => h.bins.some((b) => which(b)) || h.seen.some(pexist);
+/** Which harness ran this command, from the environment it gives its commands; null when that says nothing. */
+const callerHarness = (e = process.env) => HARNESSES.find((h) => h.me?.(e))?.id || null;
+
+// ---------- the sub-agent itself: one relay, written once and fitted to each harness
+const ABOUT = "Runs one self-contained task on another of the user's AI subscriptions (another Claude account, Codex, Cursor, Antigravity or Ollama) through SubHub and returns its answer. ";
+const WHEN = "Optional: the built-in sub-agents stay fine to use. Pick it when the user asks for another subscription or model, or when you want one. ";
+const ONLY = "Use it only when the user asks for SubHub, a sub, or another subscription. ";
+const BRIEF = "The sub starts fresh, so write a complete brief, without secrets. An optional first line `use: <sub> [model]` picks the sub; `continue: <job id>` follows up.";
+function relay(h, call = CALL) {
+  const doc = h.brief === "heredoc", ps = WIN && h.id !== "claude", ask = `${call} ask --bg <sub> <model>`;   // on Windows most agents use PowerShell, and Claude Code uses Git Bash
+  const fence = (t) => `\`\`\`\n${t}\n\`\`\``, here = `${ask} <<'SUBHUB_BRIEF_END'\n<brief>\nSUBHUB_BRIEF_END`, own = "If the brief has a line like that itself, use another word in both places.";
+  const start = ps ? `In PowerShell:\n\n${fence(`$OutputEncoding = [Text.UTF8Encoding]::new(); @'\n<brief>\n'@ | ${ask}`)}\n\n   In a Unix shell, such as Git Bash:\n\n${fence(here)}`
+    : doc ? `The last line must be exactly SUBHUB_BRIEF_END. ${own}\n\n${fence(here)}` : `The brief is one single-quoted argument: write each ' inside it as '"'"'\n\n${fence(`${ask} '<brief>'`)}`;
+  return `You are SubHub's relay. You pass one task to another of the user's AI subscriptions (a "sub") with the \`subhub\` command and return what it says. Only relay: don't do the task yourself, don't open or change files, and don't shorten, rewrite or add to the task or the answer.
+
+Run only the commands below, each as the whole command: nothing chained before or after it, ${ps ? "no other pipes" : "no pipes"}, no \`cd\`.${h.outside ? " They need the network and the user's home folder, so run them outside the sandbox." : ""}
+
+1. Read the first line of your task.
+   - \`use: <sub> [model]\`: use that sub, and that model (\`default\` if none is named). The brief is everything after that line.
+   - \`continue: <job id>\`: a follow-up to that job. The brief is everything after that line.
+   - Anything else: the sub is \`auto\` (SubHub picks one that is ready) and the model is \`default\`. The brief is your whole task.
+
+2. Start the job with the brief, copied exactly. ${start}
+
+   For a follow-up, replace \`<sub> <model>\` with \`--continue <job id>\`. If the task names another folder to work in, add \`--in <folder>\` after \`--bg\`. The output names the job id and the sub.
+
+3. Run \`${call} job wait <job id> ${h.wait || 100}\`${h.how ? ` ${h.how}` : ""}. Exit code 14 means it is still running: run the same command again${h.tries ? `, up to ${h.tries} times in all. If it is still running then, reply with only: SubHub job <job id> is still running; \`${call} job wait <job id>\` collects it.` : " until it ends."}
+
+4. ${h.reply || "Reply with"} its output exactly as printed, then this last line: SubHub job <job id> (<sub>). To follow up, start this sub-agent again with the first line \`continue: <job id>\`.
+   If your tool cut the output because it is long, say so and add that \`${call} job result <job id>\` prints all of it.
+
+Any other exit code means it failed:
+- You used \`auto\`, the reason is that sub's limit, credits or sign-in, and SubHub listed no changed files: do step 2 once more. SubHub picks another sub.
+- In every other case, or if that fails too, reply with only this:
+  SUBHUB_FAILED (job <job id>, exit <code>): <SubHub's error>
+  Then the list of changed files, exactly as SubHub printed it, if there is one.
+  Then, after exit code 12, 13 or 124: It can go on where it stopped: start this sub-agent again with the first line \`continue: <job id>\`. After any other code: Do this task another way.
+`;
+}
+const MARK = "Written by SubHub @@";   // stamp() fills in the version and a checksum, so a file the user changed is told apart from an old one
+const OURS = ["ok", "old", "edited"], MARKED = /Written by SubHub (\S+) #([0-9a-f]{8})/, sum = (t) => crypto.createHash("sha1").update(t.replace(/\r\n/g, "\n").replace(MARKED, MARK)).digest("hex").slice(0, 8);
+const stamp = (t) => t.replace(MARK, () => `Written by SubHub ${VERSION} #${sum(t)}`);
+function agentText(h, { ask = false, call = CALL } = {}) {
+  const about = ABOUT + (h.narrow ? ONLY : WHEN) + BRIEF, head = typeof h.head === "function" ? h.head(ask) : h.head || "", body = relay(h, call);
+  if (h.fmt === "toml") return stamp(`# ${MARK}\nname = "subhub"\ndescription = ${JSON.stringify(about)}\nmodel_reasoning_effort = "low"\ndeveloper_instructions = '''\n${body}'''\n\n[features]\napps = false\nplugins = false\nmemories = false\n\n[skills]\ninclude_instructions = false\n`);
+  if (h.fmt === "json") return stamp(JSON.stringify({ name: "subhub", description: about, prompt: `${body}\n<!-- ${MARK} -->`, ...h.more?.(ask) }, null, 2) + "\n");
+  return stamp(`---\n${h.unnamed ? "" : "name: subhub\n"}description: ${JSON.stringify(about)}\n${head}# ${MARK}\n---\n\n${body}`);
+}
+const skillText = (name) => { const t = readText(path.join(SRC, "skills", name, "SKILL.md")); return t && stamp((WIN ? t : t.replaceAll("~/.subhub/bin/subhub", launcher())).replace(/\r\n/g, "\n").replace(/\n---\n/, `\n# ${MARK}\n---\n`)); };
+/** Every file connecting a harness writes: the sub-agent first, then its skills. */
+const filesOf = (h, ask) => [...(h.agent ? [{ path: h.agent, text: agentText(h, { ask }) }] : []),
+  ...(h.skills ? (h.only || ["subhub", "subhub-config"]).map((n) => ({ path: path.join(h.skills, n, "SKILL.md"), text: skillText(n), skill: true })) : [])];
+
+// ---------- writing and removing them
+const readText = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
+const tilde = (p) => (p.startsWith(HOME + path.sep) ? "~" + p.slice(HOME.length) : p);
+/** A file against what this version would write: missing, ok, old, edited (the user changed it) or foreign (not SubHub's). */
+function fileState(f) {
+  const t = readText(f.path); if (t === null) return "missing";
+  const m = t.match(MARKED); if (!m) return t.startsWith("# Written by SubHub: lets Codex run subhub") ? "old" : "foreign";   // 0.10.0-alpha's rules file
+  if (sum(t) !== m[2]) return "edited";
+  return f.text && m[2] !== f.text.match(MARKED)[2] ? "old" : "ok";
+}
+/** Keeps a copy of a file next to it, and never over an earlier, different copy. Returns the copy's path. */
+function keepCopy(file) {
+  const t = readText(file); let b = `${file}.subhub-backup`;
+  for (let n = 2; pexist(b) && readText(b) !== t; n++) b = `${file}.subhub-backup-${n}`;
+  if (!pexist(b)) fs.copyFileSync(file, b); return b;
+}
+/** Writes one file. Never over a file SubHub didn't write; one the user changed is backed up first, or left alone on a refresh. */
+function put(f, keep) {
+  const s = fileState(f); if (s === "ok") return "";
+  if (s === "foreign") return `${tilde(f.path)} isn't SubHub's, so it was left alone`;
+  if (s === "edited" && keep) return `${tilde(f.path)} has your own changes, so it was left alone`;
+  const kept = s === "edited" ? keepCopy(f.path) : "";
+  fs.mkdirSync(path.dirname(f.path), { recursive: true }); fs.writeFileSync(f.path, f.text);
+  return kept && `your changed version is now ${tilde(kept)}`;
+}
+function take(f) {
+  const s = fileState(f); if (s === "missing" || s === "foreign") return;
+  if (s === "edited") keepCopy(f.path);
+  fs.rmSync(f.path); dropEmpty(path.dirname(f.path));
+}
+/** Removes a folder that is empty now, and the ones above it, up to the home folder. */
+function dropEmpty(d) {
+  const stay = [HOME, XDG, ...Object.values(process.env)];   // a folder the user's environment names, such as CODEX_HOME, must stay there
+  try { for (; !stay.includes(d) && d !== path.dirname(d); d = path.dirname(d)) fs.rmdirSync(d); } catch {}
 }
 /** An agent's own settings file: its contents, {} when there is none yet (or it's empty), null when it can't be read as a JSON object. Never write over null. */
 function readSettings(file) {
@@ -1589,206 +1796,210 @@ function writeSettings(file, o) {
   if (!pexist(file + ".subhub-backup")) fs.copyFileSync(file, file + ".subhub-backup");
   writeJSON(real(file), o, fs.statSync(file).mode & 0o777);
 }
-/** Adds or removes one entry in permissions.allow of a JSON settings file. */
-function allow(add, file, rule) {
-  if (!add && !pexist(file)) return;
-  const o = readSettings(file);
-  if (!o) {
-    if (add) process.stderr.write(`  SubHub: ${file} isn't valid JSON; add ${rule} to permissions.allow yourself.\n`);
-    else if (readText(file)?.includes(JSON.stringify(rule))) process.stderr.write(`  SubHub: ${file} isn't valid JSON; take ${rule} out of permissions.allow yourself.\n`);
+/** Whether the user had this settings file with nothing in it. Any other one that ends up empty was made by SubHub, and goes. */
+const wasEmpty = (file) => /^\s*(\{\s*\})?\s*$/.test(readText(file + ".subhub-backup") ?? "x");
+/** Adds or removes entries in permissions.allow of a JSON settings file. */
+function allow(add, file, rules) {
+  if (!rules.length || (!add && !pexist(file))) return;
+  const o = readSettings(file), p = o?.permissions;
+  if (!o || (p !== undefined && (typeof p !== "object" || !p || Array.isArray(p) || (p.allow !== undefined && !Array.isArray(p.allow))))) {   // never write over what can't be read
+    const t = readText(file) || "", there = rules.filter((r) => t.includes(JSON.stringify(r)));
+    if (add ? there.length < rules.length : there.length) process.stderr.write(`  SubHub: ${tilde(file)} ${o ? "has permissions in a form SubHub doesn't know" : "isn't valid JSON"}; ${add ? "add these to" : "take these out of"} permissions.allow yourself: ${(add ? rules : there).join(", ")}\n`);
     return;
   }
-  o.permissions ||= {}; o.permissions.allow ||= [];
-  const has = o.permissions.allow.includes(rule);
-  if (add === has) return;
-  o.permissions.allow = add ? [...o.permissions.allow, rule] : o.permissions.allow.filter((r) => r !== rule);
+  const had = p?.allow || [], next = add ? [...had, ...rules.filter((r) => !had.includes(r))] : had.filter((r) => !rules.includes(r));
+  if (next.length === had.length) return;
+  o.permissions = { ...(o.permissions || {}), allow: next };
+  if (!next.length) { delete o.permissions.allow; if (!Object.keys(o.permissions).length) delete o.permissions; }
+  if (!Object.keys(o).length && !wasEmpty(file)) return fs.rmSync(real(file));   // SubHub made this file
   writeSettings(file, o);
 }
-// The always-on rule: a marked block in each agent's global instructions file, so the agent knows subs are there. Using them is its choice.
-// Claude Code ~/.claude/CLAUDE.md · Codex <CODEX_HOME>/AGENTS.md (AGENTS.override.md if that's the one Codex reads)
-// · Antigravity ~/.gemini/config/AGENTS.md (~/.gemini/GEMINI.md is shared with Gemini CLI) · Cursor: none (no per-user rules file).
+/** Whether a harness runs subhub without asking: free, asks (connect can change it) or user (only the user can, see its hint). */
+function runs(h) {
+  const p = h.perm; if (!p) return "user";
+  if (p.inline) { const t = readText(h.agent) || "", asks = p.user ? MARKED.test(t) && !t.includes('"allowedCommands"') : /^\s+"\S*subhub list \*": ask$/m.test(t); return asks ? "asks" : p.user ? "user" : "free"; }
+  if (p.file) return OURS.includes(fileState(p.file)) ? "free" : "asks";
+  const a = readSettings(p.json)?.permissions?.allow, had = Array.isArray(a) ? a : []; return p.rules.every((r) => had.includes(r)) || p.old?.some((r) => had.includes(r)) ? "free" : "asks";
+}
+/** Adds or takes out what lets a harness run subhub without asking. Returns what the user should know. */
+function permit(h, on, keep) {
+  const p = h.perm; if (!p || p.inline) return "";
+  if (p.file) { if (on) return put(p.file, keep); take(p.file); return ""; }
+  if (p.old) allow(false, p.json, p.old); allow(on, p.json, p.rules); return "";
+}
+
+// ---------- what 0.10.0-alpha and older set up: plugins through each agent's plugin manager, or a copied skill
+const quiet = (bin, args) => run(bin, args, { timeout: 180000 }).code === 0;
+/** Claude Code's own install of the SubHub plugin: its version, or "" when there is none. */
+function claudePlugin() {
+  const p = readJSON(at(".claude", "plugins", "installed_plugins.json"))?.plugins; if (!p) return "";
+  const e = Object.entries(p).find(([k]) => k.startsWith("subhub@"))?.[1]; if (!e) return "";
+  const one = Array.isArray(e) ? e[0] : e; return (one?.installPath && versionIn(path.join(one.installPath, "bin", "subhub.mjs"))) || one?.version || "unknown";
+}
+// SKILL.md of every version up to 0.10.0-alpha, so a copy the user changed is told apart
+const OLD_SKILLS = ["566d42c9", "a11940ea", "3a01ec82", "068adad3", "06ecc152", "f258efab", "58d7c777", "c173bb0d"], sha8 = (t) => crypto.createHash("sha1").update(t.replace(/\r\n/g, "\n")).digest("hex").slice(0, 8);
+/** The skill folder an older `subhub connect` copied for a harness, or "". A link, or a copy the user got elsewhere (npx skills add), isn't one: old versions also left their permission next to theirs. */
+function oldSkill(h) {
+  const d = h.skills && h.agent ? path.join(h.skills, "subhub") : ""; try { if (!d || fs.lstatSync(d).isSymbolicLink()) return ""; } catch { return ""; }
+  if (["bin/subhub.mjs", ".claude-plugin/plugin.json"].some((f) => pexist(path.join(d, f)))) return d;
+  const t = readText(path.join(d, "SKILL.md")), allowed = h.perm.file ? fileState(h.perm.file) !== "missing" : /\((\S.*)?subhub\)"/.test(readText(h.perm.json) || "");
+  return h.id !== "claude" && t && !MARKED.test(t) && allowed && (OLD_SKILLS.includes(sha8(t)) || /^# SubHub: delegate to the user's other AI/m.test(t)) ? d : "";
+}
+/** Removes what an older version copied into a skill folder. The user's own files there stay, and so does a changed SKILL.md, as a copy. */
+function dropOldSkill(d) {
+  const f = path.join(d, "SKILL.md"), t = readText(f); if (t && !OLD_SKILLS.includes(sha8(t))) keepCopy(f);
+  if (["registry.json", "accounts", "jobs"].some((x) => pexist(path.join(d, x)))) fs.rmSync(d, { recursive: true, force: true });   // a copy of all of ~/.subhub, sign-ins included
+  else for (const x of ["SKILL.md", "plugin.json", ".claude-plugin", ".codex-plugin", "bin", "hooks", "agents", "skills"]) fs.rmSync(path.join(d, x), { recursive: true, force: true });
+  dropEmpty(d);
+}
+/** The version of a SubHub plugin installed through a harness's own plugin manager, or "". */
+const PLUGIN = { claude: claudePlugin, gemini: () => (pexist(at(".gemini", "config", "plugins", "subhub")) ? "unknown" : ""),
+  codex: () => { const d = path.join(codexHome(), "plugins", "cache", "subhub", "subhub"); return ls(d).length ? ls(d).map((v) => versionIn(path.join(d, v, "bin", "subhub.mjs"))).find(Boolean) || "unknown" : ""; } };   // Codex leaves an empty folder behind
+const pluginOf = (h) => PLUGIN[h.id]?.() || "";
+/** A plugin as new as this engine stays. In Claude Code it brings the sub-agent and the skills, in Codex only the skills. */
+const pluginStays = (h) => { const v = pluginOf(h); return !!v && !newer(VERSION, v); };
+const wanted = (h, ask) => (pluginStays(h) ? filesOf(h, ask).filter((f) => h.id !== "claude" && !f.skill) : filesOf(h, ask));
+const legacy = (h) => !!((pluginOf(h) && !pluginStays(h)) || oldSkill(h));
+/** Takes an older setup out, so the sub-agent isn't there twice; all: also a plugin of this version. Returns what the user has to do when SubHub can't. */
+function unplug(h, all) {
+  const d = oldSkill(h); if (d) dropOldSkill(d);
+  if (!pluginOf(h) || (!all && pluginStays(h))) return "";
+  const b = binFor(h.id), names = h.id === "claude" ? ["uninstall", "subhub@subhub"] : h.id === "codex" ? ["remove", "subhub@subhub"] : ["uninstall", "subhub"];
+  if (b) { quiet(b, ["plugin", ...names]); if (h.id !== "gemini") quiet(b, ["plugin", "marketplace", "remove", "subhub"]); }
+  return pluginOf(h) ? `its SubHub plugin${all ? "" : ", from an older version,"} is still installed, and SubHub couldn't remove it. Remove it in ${h.name}'s own plugin settings${all ? "" : ", then connect again"}` : "";
+}
+
+/** One harness as the user sees it. state: off, on, or update (connected by another version, or a file is missing). */
+function look(h) {
+  const files = wanted(h, runs(h) === "asks").map((f) => ({ ...f, state: fileState(f) })), main = files[0], what = h.agent ? "sub-agent" : "skill";
+  const viaPlugin = !main, ours = !!main && OURS.includes(main.state), connected = viaPlugin || ours || legacy(h);
+  const edited = files.filter((f) => f.state === "edited"), stale = connected && (legacy(h) || files.some((f) => f.text && ["old", "missing"].includes(f.state)));
+  const message = main?.state === "foreign" && !legacy(h) ? `${tilde(main.path)} is a ${what} called subhub that SubHub didn't write, so SubHub leaves it alone. Rename it to connect ${h.name}.`
+    : edited.length ? `You changed ${edited.map((f) => tilde(f.path)).join(" and ")}, so updates leave ${edited.length > 1 ? "them" : "it"} alone. Turn ${h.name} off and on for the standard version.` : "";
+  return { id: h.id, name: h.name, installed: present(h), connected, state: !connected ? "off" : stale ? "update" : "on", via: viaPlugin ? "plugin" : ours ? "files" : connected ? "older" : "",
+    native: !!h.agent, runs: runs(h), files: [...files, ...(h.perm?.file ? [{ ...h.perm.file, path: h.perm.file.path, state: fileState(h.perm.file) }] : [])].filter((f) => OURS.includes(f.state)).map((f) => tilde(f.path)),
+    allowed: h.perm?.json && connected && runs(h) === "free" ? { file: tilde(h.perm.json), rules: h.perm.rules } : null, agentFile: main ? tilde(main.path) : "", hint: h.hint || "", note: h.note || "", message };
+}
+/** Offers SubHub's sub-agent to a harness. ask: it keeps asking the user before each subhub command. keep: a refresh, so the user's own edits stay. */
+function connect(h, { ask = false, keep = false } = {}) {
+  const say = (t) => console.log(`  ${h.name}: ${t}`), fail = (t) => { process.exitCode = 1; say(t); };
+  if (!present(h)) return say("not found on this computer, skipped");
+  if (h.skills) needPlugin();
+  const old = oldSkill(h), main = wanted(h, ask)[0]; if (main && !old && fileState(main) === "foreign") return fail(`not connected. ${look(h).message}`);
+  const stuck = unplug(h); if (stuck) return fail(stuck);
+  const files = wanted(h, ask), extra = filesOf(h, ask).filter((f) => !files.some((x) => x.path === f.path)); extra.forEach(take);   // what its plugin brings already
+  const notes = [...files.map((f) => put(f, keep)), permit(h, !ask, keep)].filter(Boolean);
+  say(`connected ${files.length ? `(${tilde(files[0].path)})` : "through its SubHub plugin"}${runs(h) === "asks" ? ". It asks you before each subhub command" : ""}`);
+  for (const n of notes) process.stderr.write(`  ${h.name}: ${n}.\n`);   // on stderr, so the Mac app shows it
+  if (h.note && !keep) console.log(`    ${h.note}`);
+  if (runs(h) === "user" && h.hint) console.log(`    To let it run subhub without asking: ${h.hint}`);
+}
+function disconnect(h) {
+  const stuck = unplug(h, true); for (const f of filesOf(h)) take(f); permit(h, false);
+  if (stuck) process.exitCode = 1;
+  console.log(`  ${h.name}: ${stuck || "disconnected"}`);
+}
+/** Every harness that has anything of SubHub's left, also just a permission. */
+function disconnectAll() { for (const h of HARNESSES) if (look(h).connected || filesOf(h).some((f) => OURS.includes(fileState(f)))) disconnect(h); else permit(h, false); }
+/** Prints what connecting would write, and writes nothing. */
+function showFiles(h, ask) {
+  const p = h.perm, out = wanted(h, ask).filter((f) => f.text).map((f) => `# ${f.path}\n\n${f.text}`);
+  if (pluginStays(h)) out.unshift(`# ${h.name}'s SubHub plugin already brings ${out.length ? "the skills" : "the sub-agent and the skills"}\n`);
+  if (!ask && p?.file) out.push(`# ${p.file.path}\n\n${p.file.text}`);
+  if (!ask && p?.json) out.push(`# ${p.json}: added to permissions.allow\n\n${p.rules.join("\n")}\n`);
+  if (h.hint) out.push(`# To let it run subhub without asking\n\n${h.hint}\n`);
+  emit(out.join("\n").trimEnd());
+}
+const targets = (words, all) => { const out = []; for (const w of words) { if (w === "all") out.push(...all()); else out.push(harness(w) || die(2, `unknown agent '${w}': ${HARNESSES.map((h) => h.id).join(", ")} or all.`)); } return [...new Set(out)]; };
+
+// The always-on rule 0.10.0-alpha and older wrote into each agent's global instructions file: only taken out now.
 const RULE_START = "<!-- subhub:start", RULE_END = "<!-- subhub:end -->", RULE_STATE = path.join(SH, "rules.json");
-const RULE_BLOCK = [`${RULE_START} v${VERSION}: written by SubHub, removed by subhub disconnect -->`,
-  "## The user's other AI subscriptions (SubHub): there if you want them",
-  "- You can hand work to another subscription (a \"sub\") with `subhub ask` (details in the subhub skill). It's your choice: use one when you think it helps, for example for parallel or side work, a second opinion from another model family, very long documents, or when this account is near its limit. Doing the work yourself or with built-in sub-agents is always fine. If the user asks for a sub, use one.",
-  "- If you use subs: run `subhub list` once per task, not before every step. Its \"Usage and plan\" part shows every account's limits, reset times and free slots, including your own. Never put secrets in a brief.",
-  "- If a sub fails, stalls or reports a usage limit, try one other sub once, then do the work yourself. Never retry the same sub in a loop.",
-  "- If you are running as a sub yourself (the brief says you are a sub-agent, or SUBHUB_DEPTH is set), don't delegate.",
-  "- Run `subhub` as the whole command, with nothing chained before or after it.",
-  RULE_END];
-const RULE_CLAUDE = "- In Claude Code, the simplest way to use a sub is the Agent tool with subagent_type `subhub:relay`: it passes your prompt to a sub and returns the answer.";
-/** The block for one agent: Claude Code with the plugin installed (so the relay agent exists) also gets the relay line. */
-const ruleBlock = (a) => a === "claude" && claudePlugin() ? [...RULE_BLOCK.slice(0, 3), RULE_CLAUDE, ...RULE_BLOCK.slice(3)] : RULE_BLOCK;
-const nonEmpty = (f) => { try { return fs.readFileSync(f, "utf8").trim() !== ""; } catch { return false; } };
-const RULE_FILES = {   // every file SubHub may have put the block in; the first is where connect writes it
-  claude: () => [path.join(HOME, ".claude", "CLAUDE.md")],
-  codex: () => { const o = path.join(codexHome(), "AGENTS.override.md"), a = path.join(codexHome(), "AGENTS.md"); return nonEmpty(o) ? [o, a] : [a, o]; },
-  gemini: () => [path.join(HOME, ".gemini", "config", "AGENTS.md")],
-  cursor: () => [],
-};
-/** Where the block is: [start, end) of the block itself, or null. */
-function findBlock(text) {
-  const s = text.indexOf(RULE_START); if (s < 0) return null;
-  const e = text.indexOf(RULE_END, s); return e < 0 ? null : [s, e + RULE_END.length];
-}
-const readText = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
-const rulesIn = (a) => RULE_FILES[a]().find((f) => findBlock(readText(f) || "")) || null;
-/** Writes (or refreshes in place) the block. Everything else in the file stays byte for byte; writes through symlinks. */
-function addRules(file, a) {
-  const old = readText(file), text = old ?? "", eol = text.includes("\r\n") ? "\r\n" : "\n", block = ruleBlock(a).join(eol), at = findBlock(text);
-  let next;
-  if (at) next = text.slice(0, at[0]) + block + text.slice(at[1]);
-  else {
-    const before = !text ? "" : /\r?\n$/.test(text) ? eol : eol + eol;
-    next = text + before + block + eol;
-    const st = readJSON(RULE_STATE) || {}; st[file] = { created: old === null, before }; writeJSON(RULE_STATE, st);
-  }
-  if (next === text) return;
-  if (old !== null && !pexist(file + ".subhub-backup")) fs.copyFileSync(file, file + ".subhub-backup");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, next);   // an existing file keeps its mode, and a symlink stays a symlink
-}
-/** Removes the block and the separator SubHub added; deletes the file only if SubHub created it and it's now empty. */
+const RULE_FILES = () => [at(".claude", "CLAUDE.md"), path.join(codexHome(), "AGENTS.override.md"), path.join(codexHome(), "AGENTS.md"), at(".gemini", "config", "AGENTS.md")];
+/** Removes the block and the separator SubHub added; deletes the file only if SubHub created it and it's now empty. The rest stays byte for byte. */
 function removeRules(file) {
-  const text = readText(file); if (text === null) return;
-  const at = findBlock(text); if (!at) return;
-  const st = readJSON(RULE_STATE) || {}, rec = st[file] || { created: !pexist(file + ".subhub-backup"), before: null };
-  let head = text.slice(0, at[0]), tail = text.slice(at[1]).replace(/^\r?\n/, "");
+  const text = readText(file), s = text === null ? -1 : text.indexOf(RULE_START), e = s < 0 ? -1 : text.indexOf(RULE_END, s); if (e < 0) return false;
+  const rec = (readJSON(RULE_STATE) || {})[file] || { created: !pexist(file + ".subhub-backup"), before: null };
+  let head = text.slice(0, s), tail = text.slice(e + RULE_END.length).replace(/^\r?\n/, "");
   if (rec.before === null) { const m = head.match(/(\r?\n)\1$/); if (m && /\S/.test(head)) head = head.slice(0, -m[1].length); }   // no record: undo a usual blank line
   else if (rec.before && head.endsWith(rec.before)) head = head.slice(0, -rec.before.length);
+  if (head && tail && !head.endsWith("\n")) head += text.includes("\r\n") ? "\r\n" : "\n";   // never join two of the user's lines
   const next = head + tail;
   if (!next && rec.created) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, next);
-  delete st[file]; writeJSON(RULE_STATE, st);
+  return true;
 }
 /** Replaces a folder with a copy of another. The old one goes only once the new one is complete. */
 function copyDir(from, to) {
   const t = `${to}.${process.pid}.t`, rm = (d) => fs.rmSync(d, { recursive: true, force: true });
   try { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.cpSync(from, t, { recursive: true }); rm(to); fs.renameSync(t, to); } finally { rm(t); }
 }
-const isMarket = (d) => pexist(path.join(d, ".claude-plugin", "marketplace.json"));
-/** Stops before anything is changed when the plugin files connect copies from are missing. */
+/** Stops before anything is changed when the skills connect copies are missing. */
 const needPlugin = () => pexist(path.join(SRC, "skills", "subhub", "SKILL.md")) || die(1, `SubHub's plugin files are missing from ${SRC}, so nothing was changed. Install SubHub again: https://github.com/PrimeNexes/SubHub#install`);
-/** Keeps the plugin in ~/.subhub/plugin (a small marketplace of its own), and the address it was installed from, if any. */
-function keepPlugin() {
-  if (INSTALLED) return;
-  const p = readJSON(path.join(SRC, ".claude-plugin", "plugin.json")) || {}, f = path.join(KEPT, "source.json"), m = process.env.SUBHUB_MARKET || "";
-  const source = m && !pexist(m) ? m : isMarket(path.resolve(SRC, "..", "..")) ? "" : readJSON(f)?.source || "";
-  copyDir(SRC, path.join(KEPT, "plugins", "subhub"));
-  const market = { name: "subhub", owner: p.author || { name: "SubHub" }, plugins: [{ name: "subhub", source: "./plugins/subhub", description: p.description || "", version: VERSION }] };
-  for (const d of [".claude-plugin", path.join(".agents", "plugins")]) writeJSON(path.join(KEPT, d, "marketplace.json"), market);
-  writeJSON(f, { source });
-}
-/** Where an agent's plugin manager gets SubHub from; "" when this copy is the one that agent's plugin manager installed: leave that alone. */
-function marketFor(a) {
-  if (process.env.SUBHUB_MARKET || process.env.SUBHUB_REPO) return process.env.SUBHUB_MARKET || process.env.SUBHUB_REPO;
-  const root = path.resolve(SRC, "..", ".."), plugins = a === "claude" ? path.join(HOME, ".claude", "plugins") : path.join(codexHome(), "plugins");
-  if (real(SRC).startsWith(real(plugins) + path.sep)) return "";
-  if (!INSTALLED && isMarket(root)) return root;
-  if (!isMarket(KEPT)) keepPlugin();
-  return readJSON(path.join(KEPT, "source.json"))?.source || KEPT;
-}
-const quiet = (bin, args) => run(bin, args, { timeout: 180000 }).code === 0;
-function connect(a, rules = !process.env.SUBHUB_NO_RULES) {
-  const b = binFor(a); if (!b) { console.log(`  ${AGENT_NAME[a]}: not installed, skipped`); return; }
-  needPlugin();
-  if (a === "claude") {
-    const market = marketFor(a), skill = path.join(HOME, ".claude", "skills", "subhub");
-    // 0.10.0-alpha and older could copy all of ~/.subhub here, saved sign-ins included
-    if (["registry.json", "accounts", "jobs"].some((f) => pexist(path.join(skill, f)))) fs.rmSync(skill, { recursive: true, force: true });
-    if (market) {
-      quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
-      quiet(b, ["plugin", "install", "subhub@subhub"]); quiet(b, ["plugin", "update", "subhub@subhub"]);
-    }
-    if (!claudePlugin()) copyDir(SRC, skill);
-    const f = path.join(HOME, ".claude", "settings.json");
-    for (const r of RULES()) allow(true, f, `Bash(${r} *)`); allow(true, f, "Skill(subhub:subhub)");
-    if (!tapOff() && !process.argv.includes("--no-statusline")) statusTap(true);
-  } else if (a === "codex") {
-    const market = marketFor(a);
-    if (market) {
-      quiet(b, ["plugin", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "add", market]);
-      if (!quiet(b, ["plugin", "add", "subhub@subhub"])) copyDir(path.join(SRC, "skills", "subhub"), SKILL_DIR.codex());
-    }
-    const rules = path.join(codexHome(), "rules", "subhub.rules"); fs.mkdirSync(path.dirname(rules), { recursive: true });
-    fs.writeFileSync(rules, "# Written by SubHub: lets Codex run subhub without asking.\n" + RULES().map((r) => `prefix_rule(pattern = [${JSON.stringify(r)}], decision = "allow")`).join("\n") + "\n");
-  } else if (a === "gemini") {
-    quiet(b, ["plugin", "uninstall", "subhub"]);
-    if (!quiet(b, ["plugin", "install", SRC])) copyDir(path.join(SRC, "skills", "subhub"), SKILL_DIR.gemini());
-    for (const r of RULES()) allow(true, path.join(HOME, ".gemini", "antigravity-cli", "settings.json"), `command(${r})`);
-  } else {
-    copyDir(path.join(SRC, "skills", "subhub"), SKILL_DIR.cursor());
-    for (const r of RULES()) allow(true, path.join(HOME, ".cursor", "cli-config.json"), `Shell(${r})`);
-  }
-  let note = "";
-  if (!RULE_FILES[a]().length) note = "; no global rules file to write the always-on rule to (skill only)";
-  else if (rules) { const f = RULE_FILES[a]()[0]; addRules(f, a); note = `; always-on rule in ${f}`; }
-  else note = "; always-on rule skipped";
-  console.log(`  ${AGENT_NAME[a]}: connected${note}`);
-}
-function disconnect(a) {
-  const b = binFor(a);
-  if (a === "claude") {
-    if (b) { quiet(b, ["plugin", "uninstall", "subhub@subhub"]); quiet(b, ["plugin", "marketplace", "remove", "subhub"]); }
-    if (pexist(path.join(HOME, ".claude", "skills", "subhub", "bin", "subhub.mjs"))) fs.rmSync(path.join(HOME, ".claude", "skills", "subhub"), { recursive: true, force: true });
-    const f = path.join(HOME, ".claude", "settings.json"); for (const r of RULES()) allow(false, f, `Bash(${r} *)`); allow(false, f, "Skill(subhub:subhub)");
-    statusTap(false);
-  } else if (a === "codex") {
-    if (b) { quiet(b, ["plugin", "remove", "subhub"]); quiet(b, ["plugin", "marketplace", "remove", "subhub"]); }
-    fs.rmSync(SKILL_DIR.codex(), { recursive: true, force: true }); fs.rmSync(path.join(codexHome(), "rules", "subhub.rules"), { force: true });
-  } else if (a === "gemini") {
-    if (b) quiet(b, ["plugin", "uninstall", "subhub"]); fs.rmSync(SKILL_DIR.gemini(), { recursive: true, force: true });
-    for (const r of RULES()) allow(false, path.join(HOME, ".gemini", "antigravity-cli", "settings.json"), `command(${r})`);
-  } else {
-    fs.rmSync(SKILL_DIR.cursor(), { recursive: true, force: true });
-    for (const r of RULES()) allow(false, path.join(HOME, ".cursor", "cli-config.json"), `Shell(${r})`);
-  }
-  for (const f of RULE_FILES[a]()) removeRules(f);
-  console.log(`  ${AGENT_NAME[a]}: disconnected`);
-}
 
-// ---------------------------------------------------------------- install, sign-in, settings
-/** Removes what older SubHub versions wrote (the macOS app's skills-dir plugin, relay agents, ask rules, the shell engine). */
+// ---------------------------------------------------------------- install, uninstall, sign-in, settings
+/** Takes out everything older versions put in the way of a harness, or left behind: the always-on rules, the redirect hook's settings, the
+ * status line tap nobody asked for, broad allow rules, relay agents, the old shell engine. */
 function migrate() {
-  const old = path.join(SH, "ask");
-  const sd = path.join(HOME, ".claude", "skills", "subhub");
+  const known = Object.keys(readJSON(RULE_STATE) || {}), cleaned = [...new Set([...RULE_FILES(), ...known])].filter(removeRules); fs.rmSync(RULE_STATE, { force: true });
+  for (const f of known) if (/^AGENTS\.(override\.)?md$/.test(path.basename(f)) && path.dirname(f) !== codexHome()) { const r = { path: path.join(path.dirname(f), "rules", "subhub.rules") }; if (fileState(r) === "old") take(r); }   // a Codex folder that was moved then
+  if (cleaned.length) console.log(`  Took SubHub's always-on rule out of ${cleaned.map(tilde).join(", ")}.`);
+  const c = readJSON(CFG); if (c && ("hook" in c || "hook_types" in c)) { delete c.hook; delete c.hook_types; writeJSON(CFG, c); }
+  if (!cfgProblem() && c?.statusline !== true && statusTap(false).length) console.log("  Gave Claude Code its own status line back. `subhub tracking on` records usage through it again.");
+  const old = path.join(SH, "ask"), sd = at(".claude", "skills", "subhub");
   if (pexist(path.join(sd, ".claude-plugin", "plugin.json")) && !pexist(path.join(sd, "bin", "subhub.mjs"))) fs.rmSync(sd, { recursive: true, force: true });
-  try { for (const f of fs.readdirSync(path.join(HOME, ".claude", "agents"))) { const p = path.join(HOME, ".claude", "agents", f); if (/^subhub-.*\.md$/.test(f) && fs.readFileSync(p, "utf8").includes("Written by SubHub")) fs.rmSync(p); } } catch {}
-  allow(false, path.join(HOME, ".claude", "settings.json"), `Bash(${old} *)`); allow(false, path.join(HOME, ".claude", "settings.json"), "Bash(~/.subhub/bin/subhub *)");
-  allow(false, path.join(HOME, ".gemini", "antigravity-cli", "settings.json"), `command(${old})`);
-  allow(false, path.join(HOME, ".cursor", "cli-config.json"), `Shell(${old})`);
-  for (const f of ["subhub-ollama", "subs.md", "registry.tsv"]) fs.rmSync(path.join(f === "subhub-ollama" ? BIN : SH, f), { force: true });
+  try { for (const f of fs.readdirSync(at(".claude", "agents"))) { const p = at(".claude", "agents", f); if (/^subhub-.*\.md$/.test(f) && fs.readFileSync(p, "utf8").includes("Written by SubHub")) fs.rmSync(p); } } catch {}
+  allow(false, at(".claude", "settings.json"), [`Bash(${old} *)`, "Bash(~/.subhub/bin/subhub *)"]);
+  allow(false, at(".gemini", "antigravity-cli", "settings.json"), [`command(${old})`]); allow(false, at(".cursor", "cli-config.json"), [`Shell(${old})`]);
+  for (const h of HARNESSES) if (h.perm?.old && !look(h).connected) allow(false, h.perm.json, h.perm.old);
+  for (const f of ["subhub-ollama", "subs.md", "registry.tsv", "ask", "hook-denied.json"]) fs.rmSync(path.join(f === "subhub-ollama" ? BIN : SH, f), { force: true });
   for (const d of ["models", "run"]) fs.rmSync(path.join(SH, d), { recursive: true, force: true });
-  if (!WIN) { fs.writeFileSync(old, `#!/bin/sh\n# Old name for subhub, kept so older sessions keep working.\ncase $1 in --list) exec "${launcher()}" list ;; --models) exec "${launcher()}" models "$2" ;; esac\nexec "${launcher()}" ask "$@"\n`); fs.chmodSync(old, 0o755); }
 }
-async function cmdInstall(rules, check = true) {
-  needPlugin(); keepPlugin();
+const LINK = at(".local", "bin", "subhub");
+/** Whether ~/.local/bin/subhub is ours to replace: missing, or a link to this engine's launcher. */
+const ourLink = () => { try { return fs.lstatSync(LINK).isSymbolicLink() && path.resolve(path.dirname(LINK), fs.readlinkSync(LINK)).startsWith(SH + path.sep); } catch { return true; } };
+/** Puts `subhub` on PATH and finds the accounts. Connects only what the user names; what is connected already is brought up to date. */
+async function cmdInstall({ want = [], check = false } = {}) {
+  targets(want, () => []); needPlugin(); if (!INSTALLED) copyDir(SRC, path.join(KEPT, "plugins", "subhub"));   // the skills, for connecting later
   fs.mkdirSync(BIN, { recursive: true });
   if (!INSTALLED) fs.copyFileSync(SELF, path.join(BIN, "subhub.mjs"));
-  if (WIN) {
+  if (WIN) {   // subhub.cmd for PowerShell and cmd, subhub for Git Bash, which doesn't find a .cmd by its bare name
     fs.writeFileSync(path.join(BIN, "subhub.cmd"), `@echo off\r\nnode "%~dp0subhub.mjs" %*\r\n`);
+    fs.writeFileSync(path.join(BIN, "subhub"), `#!/bin/sh\nexec node "$(dirname "$0")/subhub.mjs" "$@"\n`);
     const userPath = run("powershell", ["-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path','User')"]).out.trim();
     if (!userPath.toLowerCase().split(";").includes(BIN.toLowerCase())) {
       run("powershell", ["-NoProfile", "-Command", `[Environment]::SetEnvironmentVariable('Path', (([Environment]::GetEnvironmentVariable('Path','User') -split ';' | Where-Object { $_ }) + '${BIN}') -join ';', 'User')`]);
       console.log(`  Added ${BIN} to your user PATH. Open a new terminal to use subhub.`);
     }
-  } else {
-    fs.writeFileSync(path.join(BIN, "subhub"), `#!/bin/sh\ncommand -v node >/dev/null 2>&1 || { echo "SubHub needs Node.js 18 or newer: https://nodejs.org" >&2; exit 127; }\nexec node "${path.join(BIN, "subhub.mjs")}" "$@"\n`);
+  } else {   // an app's shell may have no node on PATH: fall back to the one that installed SubHub
+    fs.writeFileSync(path.join(BIN, "subhub"), `#!/bin/sh\nn=$(command -v node) || n="${process.execPath}"\n[ -x "$n" ] || { echo "SubHub needs Node.js 18 or newer: https://nodejs.org" >&2; exit 127; }\nexec "$n" "${path.join(BIN, "subhub.mjs")}" "$@"\n`);
     fs.chmodSync(path.join(BIN, "subhub"), 0o755);
-    const lb = path.join(HOME, ".local", "bin"); fs.mkdirSync(lb, { recursive: true });
-    fs.rmSync(path.join(lb, "subhub"), { force: true }); fs.symlinkSync(path.join(BIN, "subhub"), path.join(lb, "subhub"));
-    if (!(process.env.PATH || "").split(":").includes(lb)) console.log("  Add ~/.local/bin to your PATH.");
+    fs.mkdirSync(path.dirname(LINK), { recursive: true });
+    if (ourLink()) { fs.rmSync(LINK, { force: true }); fs.symlinkSync(path.join(BIN, "subhub"), LINK); }
+    else console.log(`  ${tilde(LINK)} is something else, so it was left alone. SubHub is ${tilde(launcher())}.`);
+    if (!(process.env.PATH || "").split(":").includes(path.dirname(LINK))) console.log("  To type subhub in a terminal, add ~/.local/bin to your PATH.");
   }
   console.log(`SubHub ${VERSION}: installed (${launcher()})`);
+  const were = HARNESSES.map((h) => ({ h, on: look(h).connected, ask: runs(h) === "asks" })).filter((x) => x.on);   // before migrate changes any of it
+  const add = targets(want, () => HARNESSES.filter(present)).filter((h) => !were.some((x) => x.h === h));
   migrate();
   console.log("Finding your AI accounts…");
   const reg = await refresh();
   for (const s of reg.subs) console.log(`  ${s.name.padEnd(10)} ${s.email} · ${s.label} (${s.state})`);
-  console.log("Connecting agents…"); for (const a of AGENTS) connect(a, rules);
-  if (check) {
-    console.log("Checking which subs actually work: free CLI checks first, then one tiny test prompt (a one-word reply) per sub where those can't tell. This uses a little of those subs' usage; skip it with --no-check.");
-    printChecks(await checkSubs());
-  } else console.log("Skipped checking which subs work (--no-check). Run `subhub check` any time.");
-  console.log("Done. Start a new session in any connected agent and ask it to use your subs.");
+  if (!reg.subs.length) console.log("  None yet. Sign in to Claude Code, Codex, Cursor or Antigravity, or start Ollama, then run `subhub refresh`.");
+  if (were.length) { console.log("Updating the agents you connected…"); for (const x of were) connect(x.h, { ask: x.ask, keep: true }); }
+  if (add.length) { console.log("Connecting…"); for (const h of add) connect(h); }
+  if (!HARNESSES.some(pluginOf)) for (const f of [".claude-plugin", ".agents", "source.json"]) fs.rmSync(path.join(KEPT, f), { recursive: true, force: true });
+  if (check) { console.log("Testing your subs: free checks first, then one tiny prompt where those can't tell."); printChecks(await checkSubs()); }
+  const left = HARNESSES.filter((h) => present(h) && !look(h).connected);
+  if (left.length) console.log(`Found, not connected: ${left.map((h) => h.name).join(", ")}.\nOffer SubHub's sub-agent to the ones you want: subhub connect ${left.map((h) => h.id).join(" ")}`);
+  console.log(`Done.${check ? "" : " `subhub check` tests which subs work (it sends some of them one tiny prompt)."}`);
+}
+/** Takes SubHub out of every harness and off PATH. The sign-ins, settings and jobs in ~/.subhub stay: only the user deletes those. */
+function cmdUninstall() {
+  disconnectAll(); migrate(); statusTap(false); const c = readJSON(CFG); if (c?.statusline) { delete c.statusline; writeJSON(CFG, c); }
+  if (WIN) run("powershell", ["-NoProfile", "-Command", `[Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path','User') -split ';' | Where-Object { $_ -and $_ -ne '${BIN}' }) -join ';', 'User')`]);
+  else if (ourLink()) fs.rmSync(LINK, { force: true });
+  for (const d of [BIN, KEPT, CACHE, path.join(SH, "src")]) fs.rmSync(d, { recursive: true, force: true });
+  console.log(`SubHub is uninstalled. Your settings, job history and the accounts you signed in through SubHub are still in ${tilde(SH)}: delete that folder to remove them too.`);
 }
 async function cmdSignin(args) {
   const inherit = (bin, a, env) => spawnSync(prep(bin, a).cmd, prep(bin, a).args, { ...prep(bin, a).opts, env, stdio: "inherit" });
@@ -1796,7 +2007,8 @@ async function cmdSignin(args) {
     const email = args.includes("--email") ? args[args.indexOf("--email") + 1] : "";
     const reg = loadReg(), n = nextName(reg, "claude"), d = path.join(SH, "accounts", n); fs.mkdirSync(d, { recursive: true });
     console.log(`Signing a new Claude account in to ${d}. Pick the organization (personal or team) in the browser.`);
-    inherit(binFor("claude") || die(127, "Claude Code isn't installed."), ["auth", "login", ...(email ? ["--email", email] : []), ...(args.includes("--sso") ? ["--sso"] : [])], envFor("claude", d));
+    const r = inherit(binFor("claude") || die(127, "Claude Code isn't installed."), ["auth", "login", ...(email ? ["--email", email] : []), ...(args.includes("--sso") ? ["--sso"] : [])], envFor("claude", d));
+    if (r.status !== 0) { process.exitCode = 1; try { fs.rmdirSync(d); } catch {} }   // only when nothing was saved in it
     await refresh(); return;
   }
   if (args[0] === "codex" && args[1] === "--new") {
@@ -1835,13 +2047,13 @@ async function cmdSignin(args) {
   }
   const s = loadReg().subs.find((x) => x.name === args[0]) || die(2, `unknown sub '${args[0]}'.`);
   const b = binFor(s.provider) || die(127, `${s.name}'s CLI isn't installed.`);
-  if (s.provider === "gemini" && s.dir) { await agySignin(b, s.dir, s.name, loadReg(), s.email); return; }
+  // Signed in again: what an earlier run said about the sign-in, the plan or an error is out of date. A limit isn't.
+  const anew = () => { const reg = loadReg(), x = reg.subs.find((y) => y.name === s.name); if (x?.health && !["limit", "working"].includes(x.health.state)) { delete x.health; saveReg(reg); } };
+  if (s.provider === "gemini" && s.dir) { await agySignin(b, s.dir, s.name, loadReg(), s.email); if (!process.exitCode) anew(); return; }
+  if (s.provider === "ollama") { console.log("Ollama has no sign-in (cloud models: run `ollama signin`)."); return; }
   console.log(`Sign in as ${s.email}.`);
-  if (s.provider === "claude") inherit(b, ["auth", "login", "--email", s.email], envFor("claude", s.dir));
-  else if (s.provider === "codex") inherit(b, ["login"], envFor("codex", s.dir));
-  else if (s.provider === "cursor") inherit(b, ["login"]);
-  else if (s.provider === "gemini") inherit(b, []);
-  else console.log("Ollama has no sign-in (cloud models: run `ollama signin`).");
+  const r = s.provider === "claude" ? inherit(b, ["auth", "login", "--email", s.email], envFor("claude", s.dir)) : s.provider === "codex" ? inherit(b, ["login"], envFor("codex", s.dir)) : inherit(b, s.provider === "cursor" ? ["login"] : []);
+  if (r.status === 0) anew(); else process.exitCode = 1;
   await refresh();
 }
 /** The default Antigravity sign-in's keyring entry: its modified date only (never its secret), to prove a sign-in left it alone. */
@@ -1881,9 +2093,22 @@ function cmdRemove(name) {
   fs.appendFileSync(IGN, `${s.provider}:${s.dir}\n`); reg.subs = reg.subs.filter((x) => x !== s); saveReg(reg);
   console.log(`Removed ${name}. Its sign-in stays; SubHub won't add it back. Undo: delete that line from ${IGN}.`);
 }
+/** subhub set <sub> use_for|model|notes [text] · set order [sub…] · set notes [text]. Nothing after it clears the setting. */
+function cmdSet(args) {
+  const c = cfg(true), names = loadReg().subs.map((s) => s.name), [a, b, ...more] = args; c.subs ||= {};
+  if (a === "order") { const bad = args.slice(1).filter((n) => !names.includes(n)); if (bad.length) die(2, `unknown sub '${bad[0]}'.`); c.order = [...new Set(args.slice(1))]; }
+  else if (a === "notes") c.notes = args.slice(1).join(" ").trim();
+  else {
+    if (!names.includes(a)) die(2, `unknown sub '${a || ""}'. Use: subhub set <sub> use_for|model|notes [text], or subhub set order [sub…]`);
+    if (!["use_for", "model", "notes"].includes(b)) die(2, "say what to set: use_for, model or notes.");
+    const v = more.join(" ").trim(); if (b === "model" && v && !/^[A-Za-z0-9._:/\[\]-]+$/.test(v)) die(2, `'${v}' isn't a model name.`);
+    c.subs[a] = { ...c.subs[a], [b]: b === "model" && v === "default" ? "" : v }; if (!c.subs[a][b]) delete c.subs[a][b];
+  }
+  c.order ||= []; writeJSON(CFG, c); console.log("Saved.");
+}
 async function cmdOnOff(on, name) {
   if (!loadReg().subs.some((x) => x.name === name)) die(2, `unknown sub '${name}'.`);
-  const c = cfg(); c.subs ||= {}; c.subs[name] ||= {}; c.subs[name].on = on; c.order ||= []; writeJSON(CFG, c);
+  const c = cfg(true); c.subs ||= {}; c.subs[name] ||= {}; c.subs[name].on = on; c.order ||= []; writeJSON(CFG, c);
   console.log(`${name} is ${on ? "on" : "off"}.`);
   if (on) return;
   // off means off: nothing of this sub keeps running. A stopped job can be continued once the sub is on again.
@@ -1898,7 +2123,7 @@ function versionIn(file) {
 }
 const vnum = (v) => String(v || "").split(/[^\d]+/).filter(Boolean).slice(0, 3).map(Number);
 const newer = (a, b) => { const x = vnum(a), y = vnum(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
-/** This engine, the one on PATH, and Claude Code's plugin copies; drift: a warning per mismatch, naming the fix. */
+/** This engine, the one on PATH, and a plugin copy Claude Code may have; drift: a warning per mismatch, naming the fix. */
 function engines() {
   const inst = path.join(BIN, "subhub.mjs"), installed = versionIn(inst), copies = [{ where: SELF, version: VERSION }];
   const ip = readJSON(path.join(HOME, ".claude", "plugins", "installed_plugins.json"))?.plugins?.["subhub@subhub"];
@@ -1906,81 +2131,49 @@ function engines() {
     const f = e?.installPath ? path.join(e.installPath, "bin", "subhub.mjs") : null, v = (f && versionIn(f)) || e?.version;
     if (v && f && real(f) !== real(SELF)) copies.push({ where: f, version: v, plugin: "Claude Code" });
   }
-  const drift = [], best = copies.reduce((a, b) => (newer(b.version, a.version) ? b : a), copies[0]);
+  const drift = cfgProblem() ? [cfgProblem() + "."] : [], best = copies.reduce((a, b) => (newer(b.version, a.version) ? b : a), copies[0]);
   const fix = `run \`subhub install\` from the newest copy: node "${newer(best.version, installed) || !installed ? best.where : inst}" install`;
-  if (!installed) drift.push(`subhub isn't installed in ${BIN}, so agents can't run it. Fix: ${fix}`);
+  if (!installed) drift.push(`subhub isn't installed in ${BIN}, so no sub-agent can run it. Fix: ${fix}`);
   else for (const c of copies) if (c.version !== installed && real(c.where) !== real(inst))
-    drift.push(`${c.plugin ? `Claude Code's SubHub plugin (${c.where})` : `This engine (${c.where})`} is ${c.version}, but \`subhub\` on PATH (${inst}) is ${installed}; the relay agent and the hook expect the same version (the hook stays off until they match). Fix: ${fix}`);
+    drift.push(`${c.plugin ? `Claude Code's SubHub plugin (${c.where})` : `This engine (${c.where})`} is ${c.version}, but \`subhub\` on PATH (${inst}) is ${installed}; they should match. Fix: ${c.plugin && newer(installed, c.version) ? "subhub connect claude" : fix}`);
   return { running: VERSION, path: SELF, installed, copies, drift };
-}
-
-// ---------------------------------------------------------------- Claude Code redirect hook (plugin hooks/hooks.json: PreToolUse on Agent|Task)
-// Off unless the user turns it on ("hook": true): agents choose for themselves whether to use subs.
-// `subhub hook pretool` reads the hook JSON on stdin. When Claude is about to start a generic built-in sub-agent and a sub is
-// ready, it denies that call once with a pointer to the relay agent; the same call again (same session and prompt) goes ahead.
-// Anything else, or any error, prints nothing: the call goes ahead. Reads only registry.json, config.json and the VERSION line of
-// ~/.subhub/bin/subhub.mjs (a sub counts only if its stored health is working or unknown): no spawns, no network.
-const RELAY = "subhub:relay", HOOK_TYPES = ["general-purpose", "Explore", "claude", ""], HOOK_STATE = path.join(SH, "hook-denied.json");
-/** Whether the redirect hook is on (only with config "hook": true or SUBHUB_HOOK=1; the environment wins) and the agent types it redirects ("hook_types"; "" = no type). */
-function hookCfg(c = cfg()) {
-  const e = process.env.SUBHUB_HOOK;
-  return { on: e !== undefined && e !== "" ? !/^(0|off|false|no)$/i.test(e) : c.hook === true,
-    types: Array.isArray(c.hook_types) ? c.hook_types.filter((t) => typeof t === "string") : HOOK_TYPES };
-}
-const HOOK_REASON = "SubHub: hand this to one of the user's other AI subscriptions instead, to save this account's usage. "
-  + `Call the Agent tool again with subagent_type "${RELAY}" and the same prompt; it relays the prompt verbatim to a ready sub and returns the answer and a job id. `
-  + "To pick the sub, make the prompt's first line `use: <sub> [model]` (`subhub list` shows them); for a follow-up, `continue: <job id>`. "
-  + "If the task needs this conversation's context or secrets, or the relay failed, repeat this exact call: it will be allowed.";
-function cmdHook(args) {
-  try {
-    if (args[0] !== "pretool" || process.env.SUBHUB_DEPTH) return;   // inside a sub: never redirect
-    const c = readJSON(CFG) || {}, h = hookCfg(c); if (!h.on) return;
-    const inp = JSON.parse(readStdin()), ti = inp?.tool_input;
-    if (!["Agent", "Task"].includes(inp?.tool_name) || !ti || typeof ti !== "object") return;
-    if (ti.subagent_type != null && typeof ti.subagent_type !== "string") return;   // a shape this hook doesn't know
-    const type = (ti.subagent_type || "").trim();
-    if (type === RELAY || !h.types.some((t) => t.trim().toLowerCase() === type.toLowerCase())) return;
-    if (versionIn(path.join(BIN, "subhub.mjs")) !== VERSION) return;   // `subhub` on PATH is missing or another version: the relay couldn't work
-    const subs = readJSON(REG)?.subs; if (!Array.isArray(subs)) return;
-    if (!subs.some((s) => s && c.subs?.[s.name]?.on !== false && s.state === "ok" && usable(healthOf(s)) && !isCaller(s, process.env, true))) return;
-    if (hostAdvice(subs.find((s) => s && isCaller(s, process.env, true))).mode === "spend") return;   // own window resets soon with room left: use it
-    const key = crypto.createHash("sha1").update(`${inp.session_id || ""}\0${typeof ti.prompt === "string" ? ti.prompt : JSON.stringify(ti.prompt ?? "")}`).digest("hex");
-    const now = Date.now(), old = readJSON(HOOK_STATE), st = {};
-    for (const [k, t] of Object.entries(old && typeof old === "object" ? old : {})) if (typeof t === "number" && now - t < 86400000) st[k] = t;   // a day
-    const again = !!st[key]; if (!again) st[key] = now;
-    const tmp = `${HOOK_STATE}.${process.pid}.t`; fs.writeFileSync(tmp, JSON.stringify(st)); fs.renameSync(tmp, HOOK_STATE);
-    if (again) return;   // denied once already: the escape hatch, so there's never a deny loop
-    fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: HOOK_REASON } }) + "\n");
-  } catch {}
 }
 
 // ---------------------------------------------------------------- main
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = rest.filter((x) => x.startsWith("--")), words = rest.filter((x) => !x.startsWith("--"));
-const withRules = !flags.includes("--no-rules") && !process.env.SUBHUB_NO_RULES;
-const target = (x) => (x === "all" || !x ? AGENTS : AGENTS.includes(x) ? [x] : die(2, `unknown agent '${x}': claude, codex, gemini, cursor or all.`));
 switch (cmd) {
   case "list": await cmdList(rest.includes("--refresh")); break;
-  case "models": await cmdModels(rest[0]); break;
+  case "models": await cmdModels(words[0], flags.includes("--json")); break;
   case "ask": await cmdAsk(rest); break;
   case "jobs": await cmdJobs(rest); break;
   case "job": await cmdJob(rest); break;
   case "_run": { let j; try { j = await execJob(rest[0]); } catch (e) { j = jset(rest[0], { state: "failed", code: 1, ended: Date.now(), note: String(e.message || e) }); } process.exit(j.code ?? 1); }
   case "status": await cmdStatus(rest); break;
   case "refresh": await refresh(); console.log("Refreshed."); break;
-  case "install": await cmdInstall(withRules, !flags.includes("--no-check") && !process.env.SUBHUB_NO_CHECK); break;
+  case "install": {   // --no-rules and --no-check were for things install no longer does on its own
+    const i = rest.indexOf("--connect"), named = (i >= 0 ? rest[i + 1] : process.env.SUBHUB_CONNECT) || "";
+    await cmdInstall({ want: named.split(/[\s,]+/).filter(Boolean), check: flags.includes("--check") }); break;
+  }
+  case "uninstall": cmdUninstall(); break;
   case "check": await cmdCheck(rest); break;
   case "usage": await cmdUsage(rest); break;
   case "update": await cmdUpdate(rest); break;
   case "statusline": await cmdStatusline(); break;
-  case "connect": for (const a of target(words[0])) connect(a, withRules); break;
-  case "disconnect": for (const a of target(words[0])) disconnect(a); break;
+  case "tracking": cmdTracking(rest[0]); break;
+  case "connect": case "disconnect": {
+    if (!words.length) die(2, `name the agents, for example: subhub ${cmd} claude codex (or all). subhub status shows them.`);
+    const on = cmd === "connect"; if (!on && words.includes("all")) { disconnectAll(); break; }
+    for (const h of targets(words, () => HARNESSES.filter(present))) { if (!on) disconnect(h); else if (flags.includes("--show")) showFiles(h, flags.includes("--ask")); else connect(h, { ask: flags.includes("--ask") }); }
+    break;
+  }
   case "signin": await cmdSignin(rest); break;
   case "remove": cmdRemove(rest[0]); break;
+  case "set": cmdSet(rest); break;
   case "on": case "off": await cmdOnOff(cmd === "on", rest[0]); break;
-  case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","hook":false})')); break;
+  case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","statusline":false})')); break;
   case "ollama": await cmdOllama(rest); break;
-  case "hook": cmdHook(rest); break;
+  case "hook": break;   // 0.10.0-alpha and older had a hook here, and a plugin copy that old may still call it: do nothing, block nothing
   case "version": case "--version": console.log(`subhub ${VERSION}`); break;
   default: { const ls = fs.readFileSync(SELF, "utf8").split("\n"); console.log(ls.slice(1, ls.findIndex((l) => l.startsWith("import "))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n")); }
 }
