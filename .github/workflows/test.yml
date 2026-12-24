@@ -14,4 +14,5 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: node --check plugins/subhub/bin/subhub.mjs
+      - run: node test/safety.mjs
       - run: node test/smoke.mjs

@@ -1,7 +1,6 @@
 {
   "name": "subhub",
   "displayName": "SubHub",
-  "version": "0.9.0-alpha",
-  "description": "Hand work to your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama) as sub-agents.",
-  "suggestedPrompts": ["Ask my other Claude account to review this diff", "Use gemini-1 to summarise this PDF"]
+  "version": "0.11.0-alpha",
+  "description": "Sub-agents that run on your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama)."
 }
