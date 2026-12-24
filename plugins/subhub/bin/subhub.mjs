@@ -58,8 +58,13 @@ for (const d of [SH, CACHE, JOBS]) fs.mkdirSync(d, { recursive: true, mode: 0o70
 
 // ---------------------------------------------------------------- helpers
 const die = (code, msg) => { process.stderr.write(`SubHub: ${msg}\n`); process.exit(code); };
-const readJSON = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); } catch { return null; } };   // some Windows editors save a byte order mark
-const writeJSON = (f, o, mode) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = `${f}.${process.pid}.t`; fs.writeFileSync(t, JSON.stringify(o, null, 2) + "\n"); if (mode !== undefined) fs.chmodSync(t, mode); fs.renameSync(t, f); };
+const readJSON = (f) => { for (let n = 0; ; n++) try { return JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); } catch (e) { if (!WIN || n > 9 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) return null; nap(20); } };   // some Windows editors save a byte order mark
+const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** Renames over what is there. Windows refuses while another process has the file open (a second subhub reading it, a virus scanner), so it tries again for a moment. */
+function rename(from, to) { for (let n = 0; ; n++) try { return fs.renameSync(from, to); } catch (e) { if (!WIN || n > 40 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) throw e; nap(50); } }
+/** Removes a folder of SubHub's own that a sub worked in or wrote to. Windows keeps one that a process still has open: try for a few seconds, then leave it rather than fail. */
+const rmDir = (d) => { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {} };
+const writeJSON = (f, o, mode) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = `${f}.${process.pid}.t`; fs.writeFileSync(t, JSON.stringify(o, null, 2) + "\n"); if (mode !== undefined) fs.chmodSync(t, mode); rename(t, f); };
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -68,12 +73,13 @@ const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
 const pexist = (p) => fs.existsSync(p);
 /** Writes all of it to stdout before returning. console.log to a pipe finishes later, so process.exit right after it cuts anything over 64 KB. */
 function emit(text) {
+  if (WIN && process.stdout.isTTY) return console.log(text);   // the console would read the bytes in its own code page
   const b = Buffer.from(text + "\n");
   for (let at = 0; at < b.length;) {
     try { at += fs.writeSync(1, b, at); } catch (e) {
       if (e.code === "EPIPE" || e.code === "EOF") return;   // the reader has gone
       if (e.code !== "EAGAIN") throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);   // the pipe is full: give the reader a moment
+      nap(5);   // the pipe is full: give the reader a moment
     }
   }
 }
@@ -112,17 +118,22 @@ const binFor = (p) => which(BINARY[p]);
 const isShim = (cmd) => WIN && /\.(cmd|bat)$/i.test(cmd);
 const META = /([()\][%!^"`<>&|;, *?])/g;
 function escArg(a) {
-  a = String(a).replace(/(?=(\\+?)?)\1"/g, '$1$1\\"').replace(/(?=(\\+?)?)\1$/, "$1$1");
+  a = String(a); a = a.replace(/\\+/g, (m, i) => (/^("|$)/.test(a.slice(i + m.length, i + m.length + 1)) ? m + m : m)).replace(/"/g, '\\"');   // backslashes count double before a quote and at the end
   return `"${a}"`.replace(META, "^$1").replace(META, "^$1");   // twice: the shim parses its arguments again
 }
 function prep(cmd, args) {
   if (isShim(cmd)) return { cmd: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", `"${[cmd.replace(META, "^$1"), ...args.map(escArg)].join(" ")}"`], opts: { windowsVerbatimArguments: true } };
   return { cmd, args, opts: {} };
 }
+/** Windows: a timeout ends only cmd.exe, not the program it started. Ends what that cmd.exe left behind (started since, as Windows uses process ids again). */
+function sweep(r, since) {
+  if (WIN && r.error?.code === "ETIMEDOUT" && r.pid) spawnSync("powershell", ["-NoProfile", "-Command", `$t = [DateTimeOffset]::FromUnixTimeMilliseconds(${since}).LocalDateTime; Get-CimInstance Win32_Process -Filter 'ParentProcessId=${r.pid}' | Where-Object { $_.CreationDate -ge $t } | ForEach-Object { taskkill /pid $_.ProcessId /T /F }`], { windowsHide: true, timeout: 20000, stdio: "ignore" });
+  return r;
+}
 /** Runs a command and waits (for short checks). */
 function run(cmd, args, { env, input, timeout = 30000, cwd } = {}) {
-  const p = prep(cmd, args);
-  const r = spawnSync(p.cmd, p.args, { ...p.opts, env: env || process.env, input, timeout, cwd, encoding: "utf8", windowsHide: true, maxBuffer: 64 << 20 });
+  const p = prep(cmd, args), t0 = Date.now();
+  const r = spawnSync(p.cmd, p.args, { ...p.opts, env: env || process.env, input, timeout, cwd, encoding: "utf8", windowsHide: true, maxBuffer: 64 << 20 }); if (isShim(cmd)) sweep(r, t0);
   return { code: r.status ?? -1, out: r.stdout || "", err: r.stderr || "" };
 }
 /** The environment for a provider's account folder (claude: CLAUDE_CONFIG_DIR, codex: CODEX_HOME). */
@@ -205,20 +216,22 @@ const agyDir = (dir) => (dir ? ["--gemini_dir", dir] : []);
 const geminiModelsFile = (dir) => path.join(CACHE, dir ? `gemini-models-${path.basename(dir)}.txt` : "gemini-models.txt");
 /** A folder account's models, from `agy acp` (session/new returns them; no prompt is sent). "id\tname" lines like `agy models`. */
 function agyAcpModels(bin, dir) {
-  const js = `const {spawn}=require("child_process");const c=spawn(process.argv[1],process.argv.slice(2),{stdio:["pipe","pipe","ignore"],cwd:process.argv[process.argv.length-3]});let b="",i=0;const P={};
+  const p = prep(bin, ["acp", ...agyDir(dir).map((x) => x.replace("_", "-")), "--app-data-dir", "antigravity-cli"]);
+  const js = `const {spawn,spawnSync}=require("child_process");const [cmd,args,opts]=JSON.parse(process.argv[1]);const c=spawn(cmd,args,opts);let b="",i=0;const P={};
+const end=(x)=>{if(process.platform==="win32")spawnSync("taskkill",["/pid",String(c.pid),"/T","/F"],{windowsHide:true});else c.kill();process.exit(x)};
 const q=(m,p)=>new Promise(r=>{const k=++i;P[k]=r;c.stdin.write(JSON.stringify({jsonrpc:"2.0",id:k,method:m,params:p})+"\\n")});
 c.stdout.on("data",d=>{b+=d;let k;while((k=b.indexOf("\\n"))>=0){const l=b.slice(0,k);b=b.slice(k+1);try{const m=JSON.parse(l);if(m.id&&P[m.id]){P[m.id](m);delete P[m.id]}}catch{}}});
-setTimeout(()=>{c.kill();process.exit(2)},45000);
+setTimeout(()=>end(2),45000);
 (async()=>{await q("initialize",{protocolVersion:1,clientInfo:{name:"subhub",version:"0"},clientCapabilities:{}});const s=await q("session/new",{cwd:process.cwd(),mcpServers:[]});
-if(s.error){console.log("ERROR "+(s.error.message||""));c.kill();process.exit(1)}console.log("SID "+s.result.sessionId);for(const m of s.result?.models?.availableModels||[])console.log(m.modelId+"\\t"+m.name);
-await Promise.race([q("session/close",{sessionId:s.result.sessionId}),new Promise(r=>setTimeout(r,3000))]);c.kill();process.exit(0)})();`;
+if(s.error){console.log("ERROR "+(s.error.message||""));end(1)}console.log("SID "+s.result.sessionId);for(const m of s.result?.models?.availableModels||[])console.log(m.modelId+"\\t"+m.name);
+await Promise.race([q("session/close",{sessionId:s.result.sessionId}),new Promise(r=>setTimeout(r,3000))]);end(0)})();`;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subhub-acp-"));
   try {
-    const r = run(process.execPath, ["-e", js, bin, "acp", ...agyDir(dir).map((x) => x.replace("_", "-")), "--app-data-dir", "antigravity-cli"], { env: envFor("gemini", dir), timeout: 60000, cwd: tmp });
+    const r = run(process.execPath, ["-e", js, JSON.stringify([p.cmd, p.args, { ...p.opts, stdio: ["pipe", "pipe", "ignore"], cwd: dir, windowsHide: true }])], { env: envFor("gemini", dir), timeout: 60000, cwd: tmp });
     const sid = (r.out.match(/^SID ([\w-]+)$/m) || [])[1];   // the empty session SubHub opened to read the list: remove its record
-    if (sid) for (const f of ls(path.join(dir, "antigravity-cli", "conversations"))) if (f.startsWith(sid + ".db")) fs.rmSync(path.join(dir, "antigravity-cli", "conversations", f), { force: true });
+    if (sid) for (const f of ls(path.join(dir, "antigravity-cli", "conversations"))) if (f.startsWith(sid + ".db")) rmDir(path.join(dir, "antigravity-cli", "conversations", f));
     return { ...r, out: r.out.replace(/^SID .*\n?/m, "") };
-  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  } finally { rmDir(tmp); }
 }
 /** A folder account is signed in when agy saved a sign-in file there (how its runs sign in, too). */
 const agySignedIn = (dir) => ls(path.join(dir, "antigravity-cli")).some((f) => /token|oauth|cred/i.test(f) && !isDir(path.join(dir, "antigravity-cli", f)));
@@ -528,7 +541,7 @@ function agyQuota(s) {
   return new Promise((resolve) => {
     const bin = binFor("gemini"); if (!bin) return resolve(null);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subhub-quota-")), p = prep(bin, [...agyDir(s.dir), "-p", "/quota", "--output-format", "json"]);
-    let out = "", c; const end = (v) => { clearTimeout(t); if (c?.pid) killTree(c.pid); fs.rmSync(dir, { recursive: true, force: true }); resolve(v); };
+    let out = "", c; const end = (v) => { clearTimeout(t); if (c?.pid) killTree(c.pid); rmDir(dir); resolve(v); };
     const t = setTimeout(() => end(null), 30000);
     try { c = spawn(p.cmd, p.args, { ...p.opts, cwd: dir, env: envFor("gemini", s.dir), stdio: ["ignore", "pipe", "ignore"], windowsHide: true, detached: !WIN }); } catch { return end(null); }
     c.stdout.setEncoding("utf8"); c.stdout.on("data", (d) => (out += d)); c.on("error", () => end(null));
@@ -654,6 +667,8 @@ function learnCost(name, a, b) {
 
 // Claude Code status line tap: `subhub statusline` reads the status line input (which carries `rate_limits` for the
 // session's account), records it, then runs the user's own status line command with the same input and prints its output.
+/** Windows: the shell Claude Code runs commands in is Git Bash if it is there, else PowerShell. */
+const gitBash = () => [process.env.CLAUDE_CODE_GIT_BASH_PATH, ...[path.resolve(which("git") || "git", "..", ".."), path.join(process.env.ProgramFiles || "C:\\Program Files", "Git")].map((d) => path.join(d, "bin", "bash.exe"))].find((f) => f && isFile(f));
 const tapCommand = () => `node "${path.join(BIN, "subhub.mjs")}" statusline`;
 const isTap = (c) => typeof c === "string" && /subhub(\.mjs)?"?\s+statusline\b/.test(c);
 async function cmdStatusline() {
@@ -667,7 +682,7 @@ async function cmdStatusline() {
   } catch {}
   const orig = (readJSON(STATUS_TAP) || {})[dir];
   if (orig?.command && !isTap(orig.command)) {
-    const r = spawnSync(orig.command, { shell: true, input, encoding: "utf8", timeout: 5000, env: process.env, windowsHide: true });
+    const r = spawnSync(orig.command, { shell: WIN ? gitBash() || "powershell.exe" : true, input, encoding: "utf8", timeout: 5000, env: process.env, windowsHide: true });
     if (r.stdout) process.stdout.write(r.stdout);
   }
 }
@@ -804,8 +819,8 @@ function probe(s) {
         const now = loadReg().subs.find((x) => x.name === s.name)?.health;
         if (now?.state === "limit" && now.checked >= j.started) h = { state: "limit", reason: now.reason, resets: now.resets };
       }
-      if (id) fs.rmSync(path.join(JOBS, id), { recursive: true, force: true });
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (id) rmDir(path.join(JOBS, id));
+      rmDir(dir);
       resolve({ ...h, model });
     });
   });
@@ -892,7 +907,7 @@ const cliVersion = (bin) => { const r = run(bin, ["--version"], { timeout: 20000
 function pkgUpgrade(bin) {
   const p = real(bin).replace(/\\/g, "/");
   let m = p.match(/\/(?:Cellar|Caskroom)\/([^/]+)\//); if (m) return `brew upgrade ${m[1]}`;
-  m = p.match(/\/node_modules\/((?:@[^/]+\/)?[^/]+)\//); if (m) return `npm install -g ${m[1]}@latest`;
+  m = (isShim(bin) ? (readText(bin) || "").replace(/\\/g, "/") : p).match(/(?:^|[/"])node_modules\/((?:@[^/"]+\/)?[^/"]+)\//); if (m) return `npm install -g ${m[1]}@latest`;
   return "";
 }
 /** The CLI's own update subcommand, if its --help lists one. */
@@ -1078,7 +1093,9 @@ function isCaller(s, env = process.env, inClaude = !!env.CLAUDECODE) {
   if (inClaude && real(env.CLAUDE_CONFIG_DIR || path.join(HOME, ".claude")) === real(s.dir || path.join(HOME, ".claude"))) return "the Claude account you're running as";
   return "";
 }
-const readStdin = () => { try { return process.stdin.isTTY ? "" : fs.readFileSync(0, "utf8"); } catch { return ""; } };
+/** Text as PowerShell writes it too: UTF-16, or UTF-8 with a byte order mark. */
+const decode = (b) => b.toString(b[0] === 0xff && b[1] === 0xfe ? "utf16le" : "utf8").replace(/^\uFEFF+/, "");
+const readStdin = () => { try { return process.stdin.isTTY ? "" : decode(fs.readFileSync(0)); } catch { return ""; } };
 function gitSnap(cwd) {
   const st = run("git", ["status", "--porcelain", "-uall"], { cwd }); if (st.code !== 0) return null;
   return crypto.createHash("sha1").update(st.out + run("git", ["diff"], { cwd }).out).digest("hex");
@@ -1106,8 +1123,10 @@ async function cmdAsk(argv) {
     [name, model = "default", task = ""] = args; if (opt["--model"]) model = opt["--model"];
     if (!name) die(2, "name a sub, or auto to let SubHub pick a ready one: subhub ask auto default '<brief>'");
   }
+  // cmd.exe can't work in a network folder and moves to the Windows folder: the sub would work there.
+  if (WIN && !parent && !opt["--in"] && real(process.cwd()).toLowerCase() === real(process.env.SystemRoot || "C:\\Windows").toLowerCase()) die(2, "subhub was started in the Windows folder, which happens when your own folder is a network folder. Give the network folder a drive letter and work there, or name the folder to work in with --in.");
   if (args.length > 3) die(2, `the brief must be one quoted argument, but there is more after it: ${clip(args.slice(3).join(" "), 60)}. Nothing was started. Quote all of it, or send it on stdin or with --brief-file.`);
-  if (!task) task = opt["--brief-file"] ? fs.readFileSync(expand(opt["--brief-file"]), "utf8") : readStdin();
+  if (!task) task = opt["--brief-file"] ? decode(fs.readFileSync(expand(opt["--brief-file"]))) : readStdin();
   // Claude Code and Codex sessions identify themselves through their environment (isCaller).
   let env = { ...process.env };
   const isProbe = !!env.SUBHUB_PROBE;
@@ -1152,6 +1171,7 @@ async function cmdAsk(argv) {
     job.model = model;
   } else {
     const bin = binFor(s.provider) || die(127, `${name}'s CLI isn't installed.`);
+    if (isShim(bin) && cwd.startsWith("\\\\")) die(2, `${name}'s command can't work in a network folder (${cwd}). Give the folder a drive letter first.`);
     const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
       const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`); }
@@ -1231,7 +1251,7 @@ function prune() {   // jobs older than SUBHUB_JOB_DAYS (7) go
   for (const id of ls(JOBS)) {
     const j = jget(id); let t = j ? j.ended || j.started : 0;
     if (!t) try { t = fs.statSync(path.join(JOBS, id)).mtimeMs; } catch {}
-    if (t < lim && (!j || j.state !== "running" || !alive(j.pid))) fs.rmSync(path.join(JOBS, id), { recursive: true, force: true });
+    if (t < lim && (!j || j.state !== "running" || !alive(j.pid))) rmDir(path.join(JOBS, id));
   }
 }
 /** Appends timestamped progress lines; an exact repeat of the last line isn't written and doesn't count as activity. */
@@ -1247,8 +1267,8 @@ function progressLog(id) {
 }
 function failNote(j) {
   const w = whyNot(j), how = w ? `It can't be continued: ${w}.` : `Continue it: subhub ask --continue ${j.id} "<what to do next>"`;
-  const head = j.state === "timeout" ? `${j.sub} timed out after ${j.timeout} seconds` : j.state === "stalled" ? `${j.sub} showed no activity for ${j.idle} seconds and was stopped as stalled`
-    : j.state === "stopped" ? `${j.sub} was stopped` : `${j.sub} failed (exit ${j.code})`;
+  const head = j.state === "timeout" ? `${j.sub} timed out after ${j.timeout} seconds (exit ${j.code})` : j.state === "stalled" ? `${j.sub} showed no activity for ${j.idle} seconds and was stopped as stalled (exit ${j.code})`
+    : j.state === "stopped" ? `${j.sub} was stopped (exit ${j.code})` : `${j.sub} failed (exit ${j.code})`;
   const tail = jtext(j.id, "progress.log").trim().split("\n").slice(-5).join("\n");
   return `SubHub: ${head} (job ${j.id}). ${how}\nLast progress lines:\n${tail}\n`;
 }
@@ -1289,11 +1309,15 @@ function cliArgs(j, brief) {
     : ["exec", ...(sj ? ["--json"] : []), "--sandbox", "danger-full-access", "--skip-git-repo-check", "-c", 'approval_policy="never"', ...m, brief];
   else if (j.provider === "cursor") a = ["--force", "--sandbox", "disabled", "--trust", "--approve-mcps", ...(sj ? ["--output-format", "stream-json"] : []), ...(sid ? ["--resume", sid] : []), ...m, "-p", brief];
   else a = [...(j.provider === "gemini" ? agyDir(j.dir) : []), "--dangerously-skip-permissions", ...(j.settings ? ["--settings", AGY_SETTINGS] : []), ...(sj ? ["--output-format", "stream-json"] : []), ...(sid ? ["--conversation", sid] : []), ...m, "-p", brief];
-  if (isShim(j.bin)) {   // cmd.exe can't carry line breaks in an argument
+  const shim = isShim(j.bin);
+  if (shim || (WIN && brief.length > 24000)) {   // cmd.exe can't carry line breaks in an argument, nor more than 8191 characters in all; Windows itself stops at 32767
     const i = a.lastIndexOf(brief);
     if (j.provider === "claude") { a.splice(i, 1); input = brief; }
     else if (j.provider === "codex") { a[i] = "-"; input = brief; }
-    else a[i] = brief.replace(/\r?\n+/g, " ");
+    else {
+      if (shim) a[i] = brief.replace(/\r?\n+/g, " ");
+      if (!shim || prep(j.bin, a).args.at(-1).length > 7800) a[i] = `Read all of the file ${jf(j.id, "brief.txt")} first: it is your task, from another AI agent. Then do it.`;
+    }
   }
   return { args: a, input };
 }
@@ -1371,8 +1395,9 @@ async function execJob(id) {
   const r = { session: null, text: "", answer: null, error: false, seen: new Set(), buf: {}, log: (t) => { if (say(t)) active = Date.now(); } };
   jset(id, { pid: process.pid, active });
   const before = gitSnap(j.folder);
-  const stop = (w) => { if (why) return; why = w; if (child) killTree(child.pid); reject?.(Object.assign(new Error(w), { why: w })); };
-  const onSig = () => stop("stopped"); const SIGS = WIN ? ["SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"];
+  const stop = (w) => { if (why) return; why = w; if (child) killTree(child.pid); if (WIN && child) setTimeout((c) => { c.stdout?.destroy(); c.stderr?.destroy(); }, 2000, child);   // a leftover program can hold its output open after the CLI is gone
+    reject?.(Object.assign(new Error(w), { why: w })); };
+  const onSig = () => stop("stopped"); const SIGS = WIN ? ["SIGINT", "SIGHUP", "SIGBREAK"] : ["SIGTERM", "SIGINT", "SIGHUP"];
   for (const g of SIGS) process.on(g, onSig);
   const tick = setInterval(() => {
     const now = Date.now();
@@ -1465,7 +1490,7 @@ async function cmdJob(args) {
   else if (verb === "result") { if (j.state === "running") { console.log(describe(j)); process.exit(14); } result(); }
   else if (verb === "wait") {
     const until = Date.now() + (args[2] === undefined ? 600 : Math.max(0, +args[2] || 0)) * 1000;
-    while (j.state === "running" && Date.now() < until) { await sleep(Math.min(1000, Math.max(50, until - Date.now()))); j = jload(id); }
+    while (j.state === "running" && Date.now() < until) { await sleep(Math.min(1000, Math.max(50, until - Date.now()))); j = jload(id) || (pexist(jf(id, "job.json")) ? j : die(2, `no job '${id}' any more.`)); }
     if (j.state === "running") { console.log(describe(j, 5, true)); process.exit(14); }
     result();
   } else {
@@ -1526,7 +1551,7 @@ const S = { type: "string" }, N = { type: "integer" };
 // What a tool returns goes into the model's context, so it's limited. Every cut says so: a model that takes part of a file for all of it writes back only that part.
 const PAGE = 28000, RESULT_MAX = 30000;
 const tail = (s, n) => (s = s || "").length > n ? `[SubHub: only the last ${n} of ${s.length} characters]\n${s.slice(-n)}` : s;
-const shellRun = (command, timeout = 300) => { const r = spawnSync(command, { shell: true, encoding: "utf8", timeout: timeout * 1000, windowsHide: true, maxBuffer: 64 << 20 }); return `exit ${r.status}\n${tail(r.stdout, 20000)}${tail(r.stderr, 5000)}`; };
+const shellRun = (command, timeout = 300) => { const t0 = Date.now(), r = spawnSync(WIN && !/powershell/i.test(command) ? `chcp 65001>nul & ${command}` : command, { shell: true, encoding: "utf8", timeout: timeout * 1000, windowsHide: true, maxBuffer: 64 << 20 }); sweep(r, t0); return `exit ${r.status}\n${tail(r.stdout, 20000)}${tail(r.stderr, 5000)}`; };
 function readPage({ path: p, offset = 0 }) {
   const t = fs.readFileSync(expand(p), "utf8"), from = Math.min(Math.max(0, Math.floor(+offset) || 0), t.length), end = Math.min(t.length, from + PAGE);
   if (!from && end === t.length) return t;
@@ -1630,7 +1655,7 @@ async function cmdOllama(argv) {
 // bins, seen  commands and folders that mean it's on this computer (apps don't put a command on PATH)
 // agent       its sub-agent file; fmt: md (default), toml or json; head: that harness's own fields
 // skills      its skills folder, for the harnesses SubHub also gives its two skills
-// brief       how to hand over the brief: heredoc, or one quoted argument where an allow rule stops matching at a heredoc
+// brief       how to hand over the brief: heredoc, one quoted argument where an allow rule stops matching at a heredoc, or a file where the shell is cmd.exe
 // wait, how   seconds per `job wait`, from its shell limits, and how to ask its shell tool for that long; tries: at most this many
 // perm        what lets it run subhub without asking: rules in its own settings file, a rules file of ours, or a field in the agent
 //             file; hint: what the user can add where SubHub won't write (their own config, in a format it can't edit safely)
@@ -1646,11 +1671,14 @@ const WIDE = [...new Set([...CALLS, launcher()])];   // what 0.10.0-alpha and ol
 const shellMap = (ask) => `  bash:\n    "*": deny\n${each((c) => `    ${JSON.stringify(c + " *")}: ${ask ? "ask" : "allow"}\n`).join("")}`;
 const HARNESSES = [
   { id: "claude", name: "Claude Code", bins: ["claude"], seen: [at(".claude"), at("Library", "Application Support", "Claude", "claude-code")],
-    agent: at(".claude", "agents", "subhub.md"), head: "tools: Bash\nmodel: haiku\nmaxTurns: 24\nomitClaudeMd: true\n", skills: at(".claude", "skills"),
-    brief: "heredoc", wait: 150, how: "with the Bash tool's timeout set to 180000",   // it moves a sub-agent's command to the background after 180 seconds
-    perm: { json: at(".claude", "settings.json"), rules: each((c) => `Bash(${c} *)`), old: [...WIDE.map((c) => `Bash(${c} *)`), "Skill(subhub:subhub)"] }, me: (e) => !!e.CLAUDECODE },
+    agent: at(".claude", "agents", "subhub.md"), head: "tools: Bash, PowerShell\nmodel: haiku\nmaxTurns: 24\nomitClaudeMd: true\n", skills: at(".claude", "skills"),
+    brief: "heredoc", wait: 150, how: "with the shell tool's timeout set to 180000",   // it moves a sub-agent's command to the background after 180 seconds
+    // one shell's rules only: a rule for PowerShell keeps that tool on for a user whose Bash deny rules had turned it off
+    perm: { json: at(".claude", "settings.json"), get rules() { return each((c) => `${WIN && !gitBash() ? "PowerShell" : "Bash"}(${c} *)`); },
+      old: [...WIDE.map((c) => `Bash(${c} *)`), ...(WIN ? ["Bash", "PowerShell"].flatMap((t) => each((c) => `${t}(${c} *)`)) : []), "Skill(subhub:subhub)"] }, me: (e) => !!e.CLAUDECODE },
   { id: "codex", name: "Codex", bins: ["codex"], seen: [codexHome()], agent: path.join(codexHome(), "agents", "subhub.toml"), fmt: "toml", skills: path.join(codexHome(), "skills"),
-    wait: 540, how: "and keep polling that same command with empty input until it exits",
+    wait: 540, how: "and keep polling that same command with empty input until it exits", outside: WIN,   // its rules can't match a command that starts with PowerShell text
+    note: WIN ? "On Windows, Codex asks before each `subhub ask`: its rules can't allow a brief that comes from PowerShell." : undefined,
     // Codex runs a command outside its sandbox, with the network, only when a rule allows all of it. One bad rules file drops every rule the user has.
     perm: { file: { path: path.join(codexHome(), "rules", "subhub.rules"), get text() { return stamp( `# ${MARK}\nprefix_rule(pattern = [${JSON.stringify(CALLS)}, ${JSON.stringify([...VERBS, "models", "usage"])}], decision = "allow")\n`); } } },
     me: (e) => !!(e.CODEX_THREAD_ID || e.CODEX_SESSION_ID) },
@@ -1672,8 +1700,8 @@ const HARNESSES = [
   { id: "droid", name: "Factory Droid", bins: ["droid"], seen: [at(".factory")], agent: at(".factory", "droids", "subhub.md"), head: 'model: inherit\ntools: ["Execute"]\nmcpServers: []\n', wait: 100,
     note: "Until you add its permission rule, Droid refuses the sub-agent's commands. `droid rules check` tells you whether the rule is right.",
     hint: `In ~/.factory/settings.json (add the rule to permissionRules if you have some): ${JSON.stringify({ permissionRules: { version: 1, rules: [{ id: "user/subhub", decision: "allow", match: { prefix: [CALL, VERBS] }, tests: { match: [`${CALL} list`], noMatch: ["git status"] } }] } })}` },
-  { id: "qwen", name: "Qwen Code", bins: ["qwen"], seen: [process.env.QWEN_HOME || at(".qwen")], agent: path.join(process.env.QWEN_HOME || at(".qwen"), "agents", "subhub.md"), head: "tools:\n  - run_shell_command\napprovalMode: bubble\n",
-    wait: 540, how: "with the shell tool's timeout set to 600000", perm: { json: path.join(process.env.QWEN_HOME || at(".qwen"), "settings.json"), rules: each((c) => `Bash(${c} *)`) }, me: (e) => !!e.QWEN_CODE },
+  { id: "qwen", name: "Qwen Code", bins: ["qwen"], seen: [process.env.QWEN_HOME || at(".qwen")], agent: path.join(process.env.QWEN_HOME || at(".qwen"), "agents", "subhub.md"), head: `tools:\n${WIN ? "  - write_file\n" : ""}  - run_shell_command\napprovalMode: bubble\n`,
+    note: WIN ? "On Windows, Qwen Code asks before it writes the brief to a file." : undefined, brief: WIN ? "file" : undefined, wait: 540, how: "with the shell tool's timeout set to 600000", perm: { json: path.join(process.env.QWEN_HOME || at(".qwen"), "settings.json"), rules: each((c) => `Bash(${c} *)`) }, me: (e) => !!e.QWEN_CODE },
   { id: "kiro", name: "Kiro", bins: ["kiro-cli"], seen: [process.env.KIRO_HOME || at(".kiro")], agent: path.join(process.env.KIRO_HOME || at(".kiro"), "agents", "subhub.json"), fmt: "json", wait: 100,
     more: (ask) => ({ tools: ["shell"], includeMcpJson: false, ...(ask ? {} : { toolsSettings: { shell: { allowedCommands: each((c) => c.replace(/\./g, "\\.") + "( .*)?") } },   // for its older V2; permissions for V3
       permissions: { rules: [{ capability: "shell", match: each((c) => c + " *"), effect: "allow" }] } }) }), perm: { inline: true, user: true },
@@ -1706,11 +1734,13 @@ const WHEN = "Optional: the built-in sub-agents stay fine to use. Pick it when t
 const ONLY = "Use it only when the user asks for SubHub, a sub, or another subscription. ";
 const BRIEF = "The sub starts fresh, so write a complete brief, without secrets. An optional first line `use: <sub> [model]` picks the sub; `continue: <job id>` follows up.";
 function relay(h, call = CALL) {
-  const doc = h.brief === "heredoc", ps = WIN && h.id !== "claude", ask = `${call} ask --bg <sub> <model>`;   // on Windows most agents use PowerShell, and Claude Code uses Git Bash
-  const fence = (t) => `\`\`\`\n${t}\n\`\`\``, here = `${ask} <<'SUBHUB_BRIEF_END'\n<brief>\nSUBHUB_BRIEF_END`, own = "If the brief has a line like that itself, use another word in both places.";
-  const start = ps ? `In PowerShell:\n\n${fence(`$OutputEncoding = [Text.UTF8Encoding]::new(); @'\n<brief>\n'@ | ${ask}`)}\n\n   In a Unix shell, such as Git Bash:\n\n${fence(here)}`
-    : doc ? `The last line must be exactly SUBHUB_BRIEF_END. ${own}\n\n${fence(here)}` : `The brief is one single-quoted argument: write each ' inside it as '"'"'\n\n${fence(`${ask} '<brief>'`)}`;
-  return `You are SubHub's relay. You pass one task to another of the user's AI subscriptions (a "sub") with the \`subhub\` command and return what it says. Only relay: don't do the task yourself, don't open or change files, and don't shorten, rewrite or add to the task or the answer.
+  const file = h.brief === "file", both = h.id === "claude", ps = (WIN && !file) || both, ask = `${call} ask --bg <sub> <model>`;   // on Windows most agents use PowerShell; Claude Code has Git Bash, PowerShell or both, and its text is the same everywhere
+  const fence = (t) => `\`\`\`\n${t}\n\`\`\``, doc = `The last line must be exactly SUBHUB_BRIEF_END. If the brief has a line like that itself, use another word in both places.\n\n${fence(`${ask} <<'SUBHUB_BRIEF_END'\n<brief>\nSUBHUB_BRIEF_END`)}`;
+  const pwsh = `If a line of the brief starts with '@, put a space in front of it: it would end the text early.\n\n${fence(`${both ? "" : "$OutputEncoding = [Text.Encoding]::UTF8; "}@'\n<brief>\n'@ | ${ask}`)}`;
+  const start = both ? `Use the Bash tool. ${doc}\n\n   Only if you have no Bash tool, use PowerShell. ${pwsh}` : ps ? `Use the form for your shell.\n\n   PowerShell. ${pwsh}\n\n   A Unix shell, such as Git Bash. ${doc}`
+    : file ? `Write it to a new file in the temp folder first, then name that file:\n\n${fence(`${ask} --brief-file "<file>"`)}`
+    : h.brief === "heredoc" ? doc : `The brief is one single-quoted argument: write each ' inside it as '"'"'\n\n${fence(`${ask} '<brief>'`)}`;
+  return `You are SubHub's relay. You pass one task to another of the user's AI subscriptions (a "sub") with the \`subhub\` command and return what it says. Only relay: don't do the task yourself, don't open or change files${file ? " (except the brief's own file in step 2)" : ""}, and don't shorten, rewrite or add to the task or the answer.
 
 Run only the commands below, each as the whole command: nothing chained before or after it, ${ps ? "no other pipes" : "no pipes"}, no \`cd\`.${h.outside ? " They need the network and the user's home folder, so run them outside the sandbox." : ""}
 
@@ -1723,7 +1753,7 @@ Run only the commands below, each as the whole command: nothing chained before o
 
    For a follow-up, replace \`<sub> <model>\` with \`--continue <job id>\`. If the task names another folder to work in, add \`--in <folder>\` after \`--bg\`. The output names the job id and the sub.
 
-3. Run \`${call} job wait <job id> ${h.wait || 100}\`${h.how ? ` ${h.how}` : ""}. Exit code 14 means it is still running: run the same command again${h.tries ? `, up to ${h.tries} times in all. If it is still running then, reply with only: SubHub job <job id> is still running; \`${call} job wait <job id>\` collects it.` : " until it ends."}
+3. Run \`${call} job wait <job id> ${h.wait || 100}\`${h.how ? ` ${h.how}` : ""}. Exit code 14 means it is still running: run the same command again${h.tries ? `, up to ${h.tries} times in all. If it is still running then, reply with only: SubHub job <job id> is still running; \`${call} job wait <job id>\` collects it.` : " until it ends."}${ps ? ` In PowerShell every failure can show as exit code 1, so go by the text there: "Still running" means exit code 14; otherwise use the exit code SubHub's error names.` : ""}
 
 4. ${h.reply || "Reply with"} its output exactly as printed, then this last line: SubHub job <job id> (<sub>). To follow up, start this sub-agent again with the first line \`continue: <job id>\`.
    If your tool cut the output because it is long, say so and add that \`${call} job result <job id>\` prints all of it.
@@ -1782,7 +1812,7 @@ function take(f) {
 }
 /** Removes a folder that is empty now, and the ones above it, up to the home folder. */
 function dropEmpty(d) {
-  const stay = [HOME, XDG, ...Object.values(process.env)];   // a folder the user's environment names, such as CODEX_HOME, must stay there
+  const stay = [HOME, XDG, ...Object.values(process.env)].map((x) => path.join(x, ".").replace(/(?<=[^:\\/])[\\/]$/, ""));   // a folder the user's environment names, such as CODEX_HOME, must stay there
   try { for (; !stay.includes(d) && d !== path.dirname(d); d = path.dirname(d)) fs.rmdirSync(d); } catch {}
 }
 /** An agent's own settings file: its contents, {} when there is none yet (or it's empty), null when it can't be read as a JSON object. Never write over null. */
@@ -1825,7 +1855,7 @@ function runs(h) {
 function permit(h, on, keep) {
   const p = h.perm; if (!p || p.inline) return "";
   if (p.file) { if (on) return put(p.file, keep); take(p.file); return ""; }
-  if (p.old) allow(false, p.json, p.old); allow(on, p.json, p.rules); return "";
+  if (p.old) allow(false, p.json, p.old.filter((r) => !p.rules.includes(r))); allow(on, p.json, p.rules); return "";
 }
 
 // ---------- what 0.10.0-alpha and older set up: plugins through each agent's plugin manager, or a copied skill
@@ -1927,10 +1957,11 @@ function removeRules(file) {
   if (!next && rec.created) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, next);
   return true;
 }
-/** Replaces a folder with a copy of another. The old one goes only once the new one is complete. */
+/** Replaces a folder with a copy of another. The old one goes only once the new one is complete.
+ * The filter keeps Node on its JavaScript copy: the C++ one in 22.17 to 24.14 misreads non-English paths on Windows (nodejs/node issue 61878). */
 function copyDir(from, to) {
   const t = `${to}.${process.pid}.t`, rm = (d) => fs.rmSync(d, { recursive: true, force: true });
-  try { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.cpSync(from, t, { recursive: true }); rm(to); fs.renameSync(t, to); } finally { rm(t); }
+  try { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.cpSync(from, t, { recursive: true, filter: () => true }); rm(to); rename(t, to); } finally { rm(t); }
 }
 /** Stops before anything is changed when the skills connect copies are missing. */
 const needPlugin = () => pexist(path.join(SRC, "skills", "subhub", "SKILL.md")) || die(1, `SubHub's plugin files are missing from ${SRC}, so nothing was changed. Install SubHub again: https://github.com/PrimeNexes/SubHub#install`);
@@ -1956,19 +1987,30 @@ function migrate() {
 const LINK = at(".local", "bin", "subhub");
 /** Whether ~/.local/bin/subhub is ours to replace: missing, or a link to this engine's launcher. */
 const ourLink = () => { try { return fs.lstatSync(LINK).isSymbolicLink() && path.resolve(path.dirname(LINK), fs.readlinkSync(LINK)).startsWith(SH + path.sep); } catch { return true; } };
+/** subhub.cmd. cmd.exe goes back to a batch file for its next line, so the last line ends the batch file before node starts, as npm's launchers do: uninstall deletes the
+ * file while it runs. An older launcher that runs during an update goes on reading here at its own end, byte 38, which is the third line: that line sends it home. */
+const CMD_LAUNCHER = ["@echo off", 'setlocal & set "subhub=1"', "if not defined subhub exit /b", 'goto #_x_# 2>nul || title %COMSPEC% & node "%~dp0subhub.mjs" %*', ""].join("\r\n");
+/** Windows: puts SubHub's folder on the user's PATH, or takes it off. It works on the value as stored, so %VARIABLES% in it stay, and writes it only when it
+ * changes. The folder goes over in the environment: a user name can hold an apostrophe or an accent. → "changed", "same", or "" when PowerShell couldn't do it. */
+function userPath(add) {
+  const ps = ["$ErrorActionPreference = 'Stop'", "$b = $env:SUBHUB_BIN", "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)", "$old = [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames')",
+    "$kind = if ($old) { $k.GetValueKind('Path') } else { 'ExpandString' }", "$rest = @($old -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ne $b }) -join ';'",
+    add ? "$new = if ($rest -cne $old) { $old } elseif ($old) { $old.TrimEnd(';') + ';' + $b } else { $b }" : "$new = $rest",
+    "if ($new -ceq $old) { 'same' } else { $k.SetValue('Path', $new, $kind); [Environment]::SetEnvironmentVariable('SUBHUB_BIN', $null, 'User'); 'changed' }"];   // the last call tells open programs that the environment changed
+  const r = run("powershell", ["-NoProfile", "-Command", ps.join("; ")], { env: { ...process.env, SUBHUB_BIN: BIN } });
+  return r.code === 0 ? r.out.trim() : "";
+}
 /** Puts `subhub` on PATH and finds the accounts. Connects only what the user names; what is connected already is brought up to date. */
 async function cmdInstall({ want = [], check = false } = {}) {
   targets(want, () => []); needPlugin(); if (!INSTALLED) copyDir(SRC, path.join(KEPT, "plugins", "subhub"));   // the skills, for connecting later
   fs.mkdirSync(BIN, { recursive: true });
   if (!INSTALLED) fs.copyFileSync(SELF, path.join(BIN, "subhub.mjs"));
   if (WIN) {   // subhub.cmd for PowerShell and cmd, subhub for Git Bash, which doesn't find a .cmd by its bare name
-    fs.writeFileSync(path.join(BIN, "subhub.cmd"), `@echo off\r\nnode "%~dp0subhub.mjs" %*\r\n`);
+    fs.writeFileSync(path.join(BIN, "subhub.cmd"), CMD_LAUNCHER);
     fs.writeFileSync(path.join(BIN, "subhub"), `#!/bin/sh\nexec node "$(dirname "$0")/subhub.mjs" "$@"\n`);
-    const userPath = run("powershell", ["-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path','User')"]).out.trim();
-    if (!userPath.toLowerCase().split(";").includes(BIN.toLowerCase())) {
-      run("powershell", ["-NoProfile", "-Command", `[Environment]::SetEnvironmentVariable('Path', (([Environment]::GetEnvironmentVariable('Path','User') -split ';' | Where-Object { $_ }) + '${BIN}') -join ';', 'User')`]);
-      console.log(`  Added ${BIN} to your user PATH. Open a new terminal to use subhub.`);
-    }
+    const done = userPath(true);
+    if (done === "changed") console.log(`  Added ${BIN} to your user PATH. Open a new terminal to use subhub.`);
+    else if (!done) console.log(`  SubHub couldn't add its folder to your user PATH. Add it yourself, so your agents find subhub: ${BIN}`);
   } else {   // an app's shell may have no node on PATH: fall back to the one that installed SubHub
     fs.writeFileSync(path.join(BIN, "subhub"), `#!/bin/sh\nn=$(command -v node) || n="${process.execPath}"\n[ -x "$n" ] || { echo "SubHub needs Node.js 18 or newer: https://nodejs.org" >&2; exit 127; }\nexec "$n" "${path.join(BIN, "subhub.mjs")}" "$@"\n`);
     fs.chmodSync(path.join(BIN, "subhub"), 0o755);
@@ -1996,7 +2038,7 @@ async function cmdInstall({ want = [], check = false } = {}) {
 /** Takes SubHub out of every harness and off PATH. The sign-ins, settings and jobs in ~/.subhub stay: only the user deletes those. */
 function cmdUninstall() {
   disconnectAll(); migrate(); statusTap(false); const c = readJSON(CFG); if (c?.statusline) { delete c.statusline; writeJSON(CFG, c); }
-  if (WIN) run("powershell", ["-NoProfile", "-Command", `[Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path','User') -split ';' | Where-Object { $_ -and $_ -ne '${BIN}' }) -join ';', 'User')`]);
+  if (WIN) { if (!userPath(false)) console.log(`  SubHub couldn't take its folder off your user PATH. Remove it yourself: ${BIN}`); }
   else if (ourLink()) fs.rmSync(LINK, { force: true });
   for (const d of [BIN, KEPT, CACHE, path.join(SH, "src")]) fs.rmSync(d, { recursive: true, force: true });
   console.log(`SubHub is uninstalled. Your settings, job history and the accounts you signed in through SubHub are still in ${tilde(SH)}: delete that folder to remove them too.`);

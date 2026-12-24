@@ -18,7 +18,7 @@ If your sub-agents include `subhub` (`subhub:subhub` when it came as a plugin), 
 - `SUBHUB_FAILED` means no sub finished the task. If it lists changed files, look at them first. If it says the job can go on (it ran out of time, stalled or was stopped), you can continue it; otherwise do the task another way.
 
 ## The direct way: the `subhub` command
-For when there is no such sub-agent, or you want more control. Run each command on its own, with nothing chained or piped. If `subhub` isn't found, use `~/.subhub/bin/subhub`.
+For when there is no such sub-agent, or you want more control. Run each command on its own, with nothing else chained or piped. If `subhub` isn't found, use `~/.subhub/bin/subhub`.
 
 1. `subhub list` shows the ready subs, best first, with what each is for, its limits, free slots and models. Once per task is enough.
 2. Start a job. `auto` in place of a sub lets SubHub pick; `default` is the model the user chose, or the account's own.
@@ -29,9 +29,19 @@ subhub ask --bg <sub|auto> <model|default> <<'SUBHUB_BRIEF_END'
 SUBHUB_BRIEF_END
 ```
 
+   In PowerShell:
+
+```
+$OutputEncoding = [Text.Encoding]::UTF8; @'
+<brief>
+'@ | subhub ask --bg <sub|auto> <model|default>
+```
+
 3. `subhub job wait <id> 150` prints the answer. Exit 14 means still running: run it again. A longer wait is fine where your shell tool allows it.
 
-Where a heredoc isn't possible, pass the brief as one single-quoted argument, or save it and use `--brief-file <file>`. In Codex always use the single-quoted argument: its allow rule doesn't match a heredoc. `--in <folder>` runs the sub in another folder.
+Where neither is possible, save the brief and use `--brief-file <file>`, or on macOS and Linux pass it as one single-quoted argument. In Codex on macOS and Linux always use the single-quoted argument: its allow rule doesn't match a heredoc. `--in <folder>` runs the sub in another folder.
+
+On Windows, never pass the brief as an argument: only its first line would arrive. In PowerShell, put a space in front of a line of the brief that starts with `'@`, which would end the text early. PowerShell can report every failure as exit code 1: go by the text then.
 
 - Progress: `subhub job <id>`. Stop: `subhub job stop <id>`. The full answer again: `subhub job result <id>`.
 - Follow-up, also after a timeout (124), a stall (12) or a stop (13): `subhub ask --bg --continue <id>` with the brief in the same way. The sub keeps its context.

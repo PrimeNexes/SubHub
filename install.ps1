@@ -8,13 +8,22 @@ $here = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $null }
 if ($here -and (Test-Path (Join-Path $here 'plugins/subhub/bin/subhub.mjs'))) { $src = $here }
 else {
   $src = Join-Path $HOME '.subhub/src'
-  if ((Test-Path (Join-Path $src '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) { git -C $src pull -q --ff-only }
-  elseif (Get-Command git -ErrorAction SilentlyContinue) { if (Test-Path $src) { Remove-Item -Recurse -Force $src }; git clone -q --depth 1 https://github.com/PrimeNexes/SubHub.git $src }
+  if ((Test-Path (Join-Path $src '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    git -C $src pull -q --ff-only
+    if ($LASTEXITCODE) { throw 'SubHub: git could not get the current version.' }   # PowerShell does not stop at a failed program by itself
+  }
+  elseif (Get-Command git -ErrorAction SilentlyContinue) {
+    if (Test-Path $src) { Remove-Item -Recurse -Force $src }
+    git clone -q --depth 1 https://github.com/PrimeNexes/SubHub.git $src
+    if ($LASTEXITCODE) { throw 'SubHub: git could not download it.' }
+  }
   else {
     $zip = Join-Path $env:TEMP 'subhub.zip'; $tmp = Join-Path $env:TEMP 'subhub-src'
     Invoke-WebRequest https://codeload.github.com/PrimeNexes/SubHub/zip/refs/heads/main -OutFile $zip
     if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; Expand-Archive $zip $tmp
-    if (Test-Path $src) { Remove-Item -Recurse -Force $src }; Move-Item (Join-Path $tmp 'SubHub-main') $src
+    if (Test-Path $src) { Remove-Item -Recurse -Force $src }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $src) | Out-Null   # Move-Item doesn't make the folder above
+    Move-Item (Join-Path $tmp 'SubHub-main') $src
   }
 }
 node (Join-Path $src 'plugins/subhub/bin/subhub.mjs') install

@@ -202,7 +202,8 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const DROP = /^(CLAUDE|CODEX|SUBHUB|OLLAMA|ANTHROPIC|OPENAI|AGY_|XDG_|OPENCODE|KILO|COPILOT|GEMINI|ANTIGRAVITY|CURSOR|GROK|QWEN|KIRO|KIMI|CLINE|AI_AGENT$|AGENT$|PATH$)/i;
 const baseEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !DROP.test(k))), HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}` };
 const sh = (args, { env = {}, input, cwd = WORK, engine = ENGINE } = {}) => new Promise((resolve) => {
-  const c = spawn(engine.endsWith(".sh") ? "sh" : process.execPath, engine.endsWith(".sh") ? [engine] : [engine, ...args], { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
+  const [prog, argv] = engine.endsWith(".sh") ? ["sh", [engine]] : engine.endsWith(".cmd") ? ["cmd.exe", ["/d", "/c", engine, ...args]] : [process.execPath, [engine, ...args]];
+  const c = spawn(prog, argv, { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
   let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
   if (input !== undefined) c.stdin.end(input); else c.stdin.end();
   c.on("close", (code) => resolve({ code, out, err }));
@@ -251,8 +252,15 @@ ok(r.code === 6, "a Claude session on the default folder can't use claude-1 (exi
 r = await sh(["ask", "gemini-1", "x;y", "hi"]); ok(r.code === 2, "bad model name refused (exit 2)");
 r = await sh(["ask", "gemini-1", "default"], { input: "from\nSTDIN brief" }); ok(r.out.includes("gemini ran"), "brief from stdin", r.out + r.err);
 fs.writeFileSync(path.join(H, "brief.txt"), "from\nFILE brief"); r = await sh(["ask", "gemini-1", "default", "--brief-file", path.join(H, "brief.txt")]); ok(r.code === 0 && r.out.includes("gemini ran"), "brief from --brief-file");
+for (const [what, b] of [["UTF-16", Buffer.from("\uFEFFfrom\nPS brief", "utf16le")], ["UTF-8 with a byte order mark", Buffer.from("\uFEFFfrom\nPS brief")]]) {   // as PowerShell writes files and pipes
+  fs.writeFileSync(path.join(H, "brief.txt"), b); r = await sh(["ask", "cursor-1", "auto", "--brief-file", path.join(H, "brief.txt")]); const p = await sh(["ask", "cursor-1", "auto"], { input: b });
+  ok([r.out, p.out].every((t) => /from(\\n| )PS brief/.test(t) && !/\uFEFF|\\u0000/.test(t)), `a brief in ${what} is read right, from a file and on stdin`, r.out + r.err + p.out + p.err);
+}
 if (haveGit) { r = await sh(["ask", "gemini-1", "default", "x\nEDIT please"]); ok(/changed while gemini-1 ran[\s\S]*made\.txt/.test(r.out), "files changed in a git repo are listed", r.out); }
 r = await sh(["ask", "cursor-1", "auto", "hi"]); ok(r.code === 0 && r.out.includes("cursor-agent"), "cursor sub runs");
+{ const got = async (b) => { const x = await sh(["ask", "cursor-1", "auto"], { input: b }); try { const t = JSON.parse(x.out.split("\n")[0]).argv.at(-1), f = t.match(/^Read all of the file (.*) first: /)?.[1]; return f ? fs.readFileSync(f, "utf8") : t; } catch { return x.out + x.err; } };
+  const odd = String.raw`quote "a\\" and "b\" 100% %PATH% ^ (é) | y > z & C:\dir\ end\\`, long = "a word, ".repeat(5000) + "THE END", o = await got(odd), l = await got(long);
+  ok(o.includes(odd), "a brief with quotes, backslashes and shell characters arrives unchanged", o); ok(l.includes(long), "a brief of 40,000 characters arrives whole", `${l.length}: ${l.slice(0, 300)}`); }
 r = await sh(["ask", "codex-1", "default", "hi"]); ok(r.code === 0 && r.out.includes("exec"), "codex sub runs");
 r = await sh(["ask", "gemini-1", "default", "x\nSLEEP"], { env: { SUBHUB_TIMEOUT: "2" } }); ok(r.code === 124, "timeout stops the sub (exit 124)", `${r.code} ${r.err}`);
 
@@ -468,6 +476,8 @@ ok(!fs.existsSync(path.join(PLUG, "hooks")) && MANIFESTS.every((f) => !("hooks" 
 const SPACE = path.join(H, "a home"); fs.mkdirSync(path.join(SPACE, ".claude"), { recursive: true }); const lf = (s) => (s || "").replace(/\r\n/g, "\n"), shipped = lf(rd(path.join(PLUG, "agents", "subhub.md")));   // a space in the path: the engine writes the plain command, as the plugin has to
 r = await sh(["connect", "claude", "--show"], { env: { HOME: SPACE, USERPROFILE: SPACE } }); const showed = !fs.existsSync(path.join(SPACE, ".claude", "agents")) && r.out.includes(shipped); await sh(["connect", "claude"], { env: { HOME: SPACE, USERPROFILE: SPACE } });
 ok(shipped && rd(path.join(SPACE, ".claude", "agents", "subhub.md")) === shipped && showed, "the plugin's agents/subhub.md is what the engine writes for Claude Code (connect --show prints it)", rd(path.join(SPACE, ".claude", "agents", "subhub.md")));
+if (WIN) { const q = (await sh(["connect", "qwen", "--show"])).out, c = (await sh(["connect", "codex", "--show"])).out;
+  ok(/--brief-file "<file>"/.test(q) && /- write_file/.test(q) && !/OutputEncoding/.test(q) && /outside the sandbox/.test(c) && /'@ \| subhub ask --bg/.test(c), "Windows: Qwen (cmd.exe) hands the brief over in a file, Codex through PowerShell and outside its sandbox", q + c); }
 const ver = JSON.parse((await sh(["status", "--json"])).out).version;
 ok(MANIFESTS.every((f) => JSON.parse(rd(f)).version === ver) && shipped.includes(`Written by SubHub ${ver} #`)
   && [path.join(ROOT, ".claude-plugin", "marketplace.json"), path.join(ROOT, ".agents", "plugins", "marketplace.json")].every((f) => { const m = JSON.parse(rd(f)); return m.metadata.version === ver && m.plugins.every((p) => p.version === ver); }), `every manifest has the engine's version (${ver})`);
@@ -486,7 +496,7 @@ const SELF = WIN || /[^\w./-]/.test(at(".subhub")) ? "subhub" : at(".subhub", "b
 r = await sh(["connect", "claude", "codex", "cursor", "antigravity"]);
 ok(r.code === 0 && ["Claude Code: connected (~", "Codex: connected (~", "Cursor: connected (~", "Antigravity: connected (~"].every((x) => r.out.includes(x)) && [...Object.values(FILE), ...SKILLS].every((f) => /Written by SubHub/.test(rd(f))), "connect writes each agent's sub-agent and skill, and says where", r.out + r.err);
 { const fm = rd(FILE.claude).match(/^---\n([\s\S]*?)\n---/)?.[1] || "", v = (k) => fm.match(new RegExp(`^${k}: (.*)$`, "m"))?.[1];
-  ok(v("name") === "subhub" && v("model") === "haiku" && v("tools") === "Bash" && /Optional: the built-in sub-agents stay fine/.test(v("description")) && !/hooks|instead of/.test(fm), "Claude Code's sub-agent: Haiku, Bash only, and it leaves the choice to Claude", fm); }
+  ok(v("name") === "subhub" && v("model") === "haiku" && v("tools") === "Bash, PowerShell" && /Optional: the built-in sub-agents stay fine/.test(v("description")) && !/hooks|instead of/.test(fm), "Claude Code's sub-agent: Haiku, shell tools only (PowerShell for Windows without Git Bash), and it leaves the choice to Claude", fm); }
 ok([FILE.claude, FILE.codex, FILE.cursor, FILE.gemini].every((f) => rd(f).includes(`${SELF} ask --bg <sub> <model>`) && rd(f).includes(`${SELF} job wait <job id> `) && /--continue <job id>/.test(rd(f)) && /SUBHUB_FAILED/.test(rd(f))), "each one asks in the background, waits in steps, follows up, and has one line for a failure");
 ok(allowOf(".claude", "settings.json").join() === names.flatMap((c) => ["list", "ask", "job"].map((v) => `Bash(${c} ${v} *)`)).join(), "Claude Code may run list, ask and job, nothing else", rd(at(".claude", "settings.json")));
 ok(rd(at(".codex", "rules", "subhub.rules")).includes(`prefix_rule(pattern = [${JSON.stringify(names)}, ["list","ask","job"`), "Codex has its rule", rd(at(".codex", "rules", "subhub.rules")));
@@ -643,7 +653,10 @@ ok(await on() === "" && /Found, not connected: Claude Code, Codex, Cursor, Antig
 ok(!runs(c0).length && /`subhub check` tests which subs work/.test(r.out) && rd(CMD) === CMD0 && rd(AMD) === AMD0 && !fs.existsSync(GMD), "install sends no test prompt and writes no rule", JSON.stringify(calls().slice(c0)));
 c0 = calls().length; r = await sh(["install", "--check"]); ok(/Testing your subs: .*tiny prompt/.test(r.out) && /^gemini-1 .* working/m.test(r.out) && runs(c0).length > 0, "install --check tests the subs, and says it sends a prompt", r.out);
 if (!WIN) { const l = spawnSync(path.join(H, ".local", "bin", "subhub"), ["version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "~/.local/bin/subhub runs", l.stderr); }
-else { const l = spawnSync("cmd.exe", ["/d", "/c", path.join(H, ".subhub", "bin", "subhub.cmd"), "version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "subhub.cmd runs", l.stderr); }
+else { const l = spawnSync("cmd.exe", ["/d", "/c", path.join(H, ".subhub", "bin", "subhub.cmd"), "version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "subhub.cmd runs", l.stderr);
+  r = await sh(["job", "nope"], { engine: path.join(H, ".subhub", "bin", "subhub.cmd") }); ok(r.code === 2 && /no job 'nope'/.test(r.err), "subhub.cmd passes on the exit code", JSON.stringify(r));
+  fs.writeFileSync(path.join(H, ".subhub", "bin", "subhub.cmd"), `@echo off\r\nnode "%~dp0subhub.mjs" %*\r\n`);   // an update started from an older launcher, which it replaces
+  r = await sh(["install", "--no-rules", "--no-check"], { engine: path.join(H, ".subhub", "bin", "subhub.cmd") }); ok(r.code === 0 && !/recognized|batch file/.test(r.err) && r.out.split(": installed (").length === 2, "an older subhub.cmd that is replaced while it runs ends cleanly, and runs its command once", JSON.stringify(r)); }
 r = await sh(["install", "--connect", "claude,codex"]); ok(r.code === 0 && await on() === "claude,codex", "install --connect connects the agents it names", r.out + r.err);
 r = await sh(["install"], { env: { SUBHUB_CONNECT: "cursor" }, engine: WIN ? ENGINE : path.join(ROOT, "install.sh") });
 ok(r.code === 0 && await on() === "claude,codex,cursor", "SUBHUB_CONNECT does the same for the one-line installer, next to those already connected", r.out + r.err);
@@ -657,7 +670,8 @@ const team = Object.values(subs).find((s) => /Acme/.test(s.label)).name;
 await sh(["remove", team]); r = await sh(["status", "--json", "--refresh"]); ok(!JSON.parse(r.out).subs.some((s) => s.name === team), "removed sub isn't added back");
 // uninstall: out of every agent and off PATH; the sign-ins, settings and jobs stay
 mk(path.join(H, ".subhub", "accounts", "claude-9", "who.json"), "{}"); await sh(["tracking", "on"]); await sh(["set", "notes", "Mine."]); const jobs0 = fs.readdirSync(JOBS).length, cur0 = rd(S2);
-r = await sh(["uninstall"]); ok(r.code === 0 && ![...Object.values(FILE), ...SKILLS, at(".codex", "rules", "subhub.rules"), at(".local", "bin", "subhub"), at(".subhub", "bin"), at(".subhub", "plugin"), at(".subhub", "cache")].some((f) => fs.existsSync(f)), "uninstall removes SubHub's files, its rules and the command", r.out + r.err);
+r = await sh(["uninstall"], WIN ? { engine: path.join(H, ".subhub", "bin", "subhub.cmd") } : {}); if (WIN) ok(r.code === 0 && !/recognized|batch file/.test(r.err), "uninstall through subhub.cmd, which it deletes, ends cleanly", JSON.stringify(r));
+ok(r.code === 0 && ![...Object.values(FILE), ...SKILLS, at(".codex", "rules", "subhub.rules"), at(".local", "bin", "subhub"), at(".subhub", "bin"), at(".subhub", "plugin"), at(".subhub", "cache")].some((f) => fs.existsSync(f)), "uninstall removes SubHub's files, its rules and the command", r.out + r.err);
 ok(/statusline/.test(cur0) && JSON.parse(rd(S2)).statusLine.command === "echo MYLINE" && allowOf(".cursor", "cli-config.json").join() === "Shell(ls)" && rd(CMD) === CMD0 && rd(AMD) === AMD0, "uninstall gives back the status line and leaves the user's own settings", rd(S2));
 ok(["accounts/claude-9/who.json", "registry.json", "config.json"].every((f) => fs.existsSync(at(".subhub", f))) && conf().notes === "Mine." && fs.readdirSync(JOBS).length === jobs0 && /still in ~/.test(r.out), "uninstall keeps the sign-ins, settings and jobs in ~/.subhub, and says so", r.out);
 

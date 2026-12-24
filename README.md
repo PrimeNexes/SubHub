@@ -77,7 +77,7 @@ To update SubHub, run the installer again. It also updates the agents you connec
 | Cline | `cline` | `~/.cline/agents/subhub.yaml` | Up to Cline's own settings |
 | Amp, Crush, Pi, Warp, Zed | `shared` | `~/.agents/skills/subhub/SKILL.md` (a skill: these take no sub-agents from you) | Up to each agent's own settings |
 
-- **"Yes"** means `connect` adds the entry. It covers `subhub list`, `ask` and `job` (in Codex also `models` and `usage`). Cursor's setting can't be narrowed, so it allows every `subhub` command. For Cursor and Antigravity it goes in the settings of their command-line tools, so their apps may still ask. `subhub connect <id> --ask` leaves the entry out, so the agent asks you each time.
+- **"Yes"** means `connect` adds the entry. It covers `subhub list`, `ask` and `job` (in Codex also `models` and `usage`). On Windows, Codex still asks before each `subhub ask` (its rules can't allow a brief that comes from PowerShell), Qwen Code asks before it writes the brief to a file, and Claude Code may ask when it uses PowerShell instead of Git Bash. Cursor's setting can't be narrowed, so it allows every `subhub` command. For Cursor and Antigravity it goes in the settings of their command-line tools, so their apps may still ask. `subhub connect <id> --ask` leaves the entry out, so the agent asks you each time.
 - **"If you add"** means SubHub won't edit that setting. `connect` prints the exact line to add.
 - `subhub connect <id> --show` prints everything it would write, and writes nothing.
 - Claude Code, Codex, Cursor and Antigravity also get two skills: `subhub` (using subs) and `subhub-config` (setup). The `cursor-agent` command doesn't read personal sub-agents, so there the `subhub` skill does the job.
@@ -126,7 +126,7 @@ Ask any connected agent in plain words, or let it decide:
 - "Use gemini-1 to summarise docs/spec.pdf."
 - "Ask Codex for a second opinion on the race in worker.go, report only."
 
-**The sub-agent** only relays. It passes the task on word for word, waits, and returns the sub's answer, the list of changed files and a job id. The relay itself uses a little of your own agent's usage; in Claude Code it runs on Haiku with only the Bash tool. The first line of its task can say where to send it:
+**The sub-agent** only relays. It passes the task on word for word, waits, and returns the sub's answer, the list of changed files and a job id. The relay itself uses a little of your own agent's usage; in Claude Code it runs on Haiku with only a shell tool (Bash, or PowerShell on Windows without Git Bash). The first line of its task can say where to send it:
 
 | First line | What happens |
 |---|---|
