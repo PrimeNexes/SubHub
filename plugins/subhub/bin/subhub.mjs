@@ -36,7 +36,7 @@
 //   subhub remove <sub> · subhub config · subhub refresh · subhub version
 //   subhub ollama [--model M] [task]   a local Ollama model as an agent that can use your other subs
 //
-// ask exit codes: 0 answer · 2 bad sub, model, folder or job · 3 loop guard · 4 empty answer · 6 that sub is you
+// ask exit codes: 0 answer · 2 bad sub, model, folder or job, or no brief · 3 loop guard · 4 empty answer · 6 that sub is you
 // 7 not signed in / app not running · 8 turned off · 9 known to be at its usage limit or out of credits (--force tries anyway)
 // 10 signed in as another account · 11 can't continue that job
 // 12 stalled (no activity for SUBHUB_IDLE seconds) · 13 stopped · 14 still running (job wait/result) · 124 timeout · 127 CLI missing
@@ -44,6 +44,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import tty from "node:tty";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -58,10 +59,11 @@ for (const d of [SH, CACHE, JOBS]) fs.mkdirSync(d, { recursive: true, mode: 0o70
 
 // ---------------------------------------------------------------- helpers
 const die = (code, msg) => { process.stderr.write(`SubHub: ${msg}\n`); process.exit(code); };
-const readJSON = (f) => { for (let n = 0; ; n++) try { return JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); } catch (e) { if (!WIN || n > 9 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) return null; nap(20); } };   // some Windows editors save a byte order mark
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-/** Renames over what is there. Windows refuses while another process has the file open (a second subhub reading it, a virus scanner), so it tries again for a moment. */
-function rename(from, to) { for (let n = 0; ; n++) try { return fs.renameSync(from, to); } catch (e) { if (!WIN || n > 40 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) throw e; nap(50); } }
+/** Windows refuses to read or replace a file that another process has open in the wrong way (a second subhub, a virus scanner): try again for a moment. */
+function patient(f, ms) { for (const end = Date.now() + ms; ; nap(20)) try { return f(); } catch (e) { if (!WIN || Date.now() > end || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) throw e; } }
+const read = (f) => patient(() => fs.readFileSync(f, "utf8"), 500), rename = (from, to) => patient(() => fs.renameSync(from, to), 2000);
+const readJSON = (f) => { try { return JSON.parse(read(f).replace(/^\uFEFF/, "")); } catch { return null; } };   // some Windows editors save a byte order mark
 /** Removes a folder of SubHub's own that a sub worked in or wrote to. Windows keeps one that a process still has open: try for a few seconds, then leave it rather than fail. */
 const rmDir = (d) => { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {} };
 const writeJSON = (f, o, mode) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = `${f}.${process.pid}.t`; fs.writeFileSync(t, JSON.stringify(o, null, 2) + "\n"); if (mode !== undefined) fs.chmodSync(t, mode); rename(t, f); };
@@ -73,7 +75,7 @@ const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
 const pexist = (p) => fs.existsSync(p);
 /** Writes all of it to stdout before returning. console.log to a pipe finishes later, so process.exit right after it cuts anything over 64 KB. */
 function emit(text) {
-  if (WIN && process.stdout.isTTY) return console.log(text);   // the console would read the bytes in its own code page
+  if (WIN && tty.isatty(1)) return console.log(text);   // the console would read the bytes in its own code page
   const b = Buffer.from(text + "\n");
   for (let at = 0; at < b.length;) {
     try { at += fs.writeSync(1, b, at); } catch (e) {
@@ -672,7 +674,7 @@ const gitBash = () => [process.env.CLAUDE_CODE_GIT_BASH_PATH, ...[path.resolve(w
 const tapCommand = () => `node "${path.join(BIN, "subhub.mjs")}" statusline`;
 const isTap = (c) => typeof c === "string" && /subhub(\.mjs)?"?\s+statusline\b/.test(c);
 async function cmdStatusline() {
-  const input = readStdin(), dir = real(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, ".claude"));
+  const input = await readStdin(3000) ?? "", dir = real(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, ".claude"));
   try {
     const j = JSON.parse(input), wins = statuslineWindows(j?.rate_limits);
     if (wins.length) {
@@ -1095,7 +1097,17 @@ function isCaller(s, env = process.env, inClaude = !!env.CLAUDECODE) {
 }
 /** Text as PowerShell writes it too: UTF-16, or UTF-8 with a byte order mark. */
 const decode = (b) => b.toString(b[0] === 0xff && b[1] === 0xfe ? "utf16le" : "utf8").replace(/^\uFEFF+/, "");
-const readStdin = () => { try { return process.stdin.isTTY ? "" : decode(fs.readFileSync(0)); } catch { return ""; } };
+/** Everything that comes in on stdin. It can come late or in pieces (`make-brief | subhub ask`), so this waits for its end. Only its beginning has a limit (milliseconds), as an
+ * agent's shell may leave stdin open with nothing in it: null then, as something may still have been on its way. */
+async function readStdin(limit) {
+  let s, late = false; try { if (tty.isatty(0)) return ""; s = process.stdin; } catch { return ""; }
+  const parts = [];
+  await new Promise((done) => {
+    const t = setTimeout(() => { late = true; s.pause(); s.unref?.(); done(); }, limit), end = () => { clearTimeout(t); done(); };
+    s.on("data", (d) => { clearTimeout(t); parts.push(d); }); for (const e of ["end", "error", "close"]) s.on(e, end);
+  });
+  return late ? null : decode(Buffer.concat(parts));
+}
 function gitSnap(cwd) {
   const st = run("git", ["status", "--porcelain", "-uall"], { cwd }); if (st.code !== 0) return null;
   return crypto.createHash("sha1").update(st.out + run("git", ["diff"], { cwd }).out).digest("hex");
@@ -1103,6 +1115,7 @@ function gitSnap(cwd) {
 
 // Every brief gets this: in a headless run nobody collects background work, and the run would wait on it.
 const FOREGROUND = "Run every command in the foreground and wait for it to finish. Never start background tasks, background agents or processes that keep running (servers, watchers): nobody collects them in a headless run, and the run would hang.";
+const STDIN_WAIT = +process.env.SUBHUB_STDIN || 60;   // seconds for a brief on stdin to begin
 const IDLE = 900;   // default SUBHUB_IDLE: longer than one long command (Claude's Bash tool caps a command at 10 minutes)
 
 /** Records what an ask just found out about a sign-in, so the next `ask auto` picks another sub. */
@@ -1126,7 +1139,9 @@ async function cmdAsk(argv) {
   // cmd.exe can't work in a network folder and moves to the Windows folder: the sub would work there.
   if (WIN && !parent && !opt["--in"] && real(process.cwd()).toLowerCase() === real(process.env.SystemRoot || "C:\\Windows").toLowerCase()) die(2, "subhub was started in the Windows folder, which happens when your own folder is a network folder. Give the network folder a drive letter and work there, or name the folder to work in with --in.");
   if (args.length > 3) die(2, `the brief must be one quoted argument, but there is more after it: ${clip(args.slice(3).join(" "), 60)}. Nothing was started. Quote all of it, or send it on stdin or with --brief-file.`);
-  if (!task) task = opt["--brief-file"] ? decode(fs.readFileSync(expand(opt["--brief-file"]))) : readStdin();
+  if (!task) task = opt["--brief-file"] ? decode(fs.readFileSync(expand(opt["--brief-file"]))) : await readStdin(STDIN_WAIT * 1000);
+  if (task === null) die(2, `nothing came in on stdin within ${STDIN_WAIT} seconds. Nothing was started. ${parent ? 'Give the message as an argument ("carry on" will do)' : "Give the brief as one quoted argument"}, or save it to a file and use --brief-file.`);
+  if (!parent && !task.trim()) die(2, "there is no brief. Nothing was started. Give it as one quoted argument, on stdin or with --brief-file.");
   // Claude Code and Codex sessions identify themselves through their environment (isCaller).
   let env = { ...process.env };
   const isProbe = !!env.SUBHUB_PROBE;
@@ -1198,19 +1213,23 @@ async function cmdAsk(argv) {
   process.stderr.write(`SubHub: job ${job.id} (progress: subhub job ${job.id})\n`);
   for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
   Object.assign(process.env, env);
-  const j = await execJob(job.id);
+  finish(await execJob(job.id));
+}
+/** Prints a finished job's answer and ends with its exit code. An answer that can't be read must not pass for an empty one. */
+function finish(j) {
   if (j.code !== 0) process.stderr.write(failNote(j));
-  const answer = jtext(j.id, "answer.txt"), changes = jtext(j.id, "changes.txt");
+  const f = jf(j.id, "answer.txt"), changes = jtext(j.id, "changes.txt"); let answer = "", why = "it is empty"; try { answer = read(f); } catch (e) { why = e.code || e.message; }
   if (answer) emit(answer);
   if (changes) emit("\n" + changes);
-  process.exit(j.code);
+  if (!answer && j.code === 0) die(1, `job ${j.id} is done, but its answer can't be read (${f}: ${why}).`);
+  process.exit(j.code ?? 1);
 }
 
 // ---------------------------------------------------------------- jobs: ~/.subhub/jobs/<id>/ job.json brief.txt progress.log stdout.log stderr.log answer.txt
 const jf = (id, f = "job.json") => path.join(JOBS, id, f);
 const jget = (id) => /^[\w-]+$/.test(id || "") ? readJSON(jf(id)) : null;
 const jset = (id, o) => { const j = { ...jget(id), ...o }; writeJSON(jf(id), j); return j; };
-const jtext = (id, f) => { try { return fs.readFileSync(jf(id, f), "utf8"); } catch { return ""; } };
+const jtext = (id, f) => { try { return read(jf(id, f)); } catch { return ""; } };
 const ls = (d) => { try { return fs.readdirSync(d); } catch { return []; } };
 const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1310,7 +1329,8 @@ function cliArgs(j, brief) {
   else if (j.provider === "cursor") a = ["--force", "--sandbox", "disabled", "--trust", "--approve-mcps", ...(sj ? ["--output-format", "stream-json"] : []), ...(sid ? ["--resume", sid] : []), ...m, "-p", brief];
   else a = [...(j.provider === "gemini" ? agyDir(j.dir) : []), "--dangerously-skip-permissions", ...(j.settings ? ["--settings", AGY_SETTINGS] : []), ...(sj ? ["--output-format", "stream-json"] : []), ...(sid ? ["--conversation", sid] : []), ...m, "-p", brief];
   const shim = isShim(j.bin);
-  if (shim || (WIN && brief.length > 24000)) {   // cmd.exe can't carry line breaks in an argument, nor more than 8191 characters in all; Windows itself stops at 32767
+  // cmd.exe can't carry line breaks in an argument, nor more than 8191 characters in all. Windows itself stops at 32767 characters, and Linux at 128 KB for one argument.
+  if (shim || Buffer.byteLength(brief) > (WIN ? 24000 : 120000)) {
     const i = a.lastIndexOf(brief);
     if (j.provider === "claude") { a.splice(i, 1); input = brief; }
     else if (j.provider === "codex") { a[i] = "-"; input = brief; }
@@ -1479,20 +1499,14 @@ async function cmdJob(args) {
   const verb = ["tail", "result", "wait", "stop"].includes(args[0]) ? args[0] : "show", id = verb === "show" ? args[0] : args[1];
   if (!id) die(2, "name a job, for example: subhub job a1b2c3 (subhub jobs lists them)");
   let j = jload(id) || die(2, `no job '${id}'. subhub jobs lists them.`);
-  const result = () => {
-    if (j.code !== 0) process.stderr.write(failNote(j));
-    const a = jtext(id, "answer.txt"), c = jtext(id, "changes.txt");
-    if (a) emit(a); if (c) emit("\n" + c);
-    process.exit(j.code ?? 1);
-  };
   if (verb === "show") console.log(args.includes("--json") ? JSON.stringify({ ...j, sinceActivity: Date.now() - (j.active || j.started), continuable: !whyNot(j) }) : describe(j));
   else if (verb === "tail") console.log(jtext(id, "progress.log").trimEnd().split("\n").slice(-(+args[2] || 20)).join("\n"));
-  else if (verb === "result") { if (j.state === "running") { console.log(describe(j)); process.exit(14); } result(); }
+  else if (verb === "result") { if (j.state === "running") { console.log(describe(j)); process.exit(14); } finish(j); }
   else if (verb === "wait") {
     const until = Date.now() + (args[2] === undefined ? 600 : Math.max(0, +args[2] || 0)) * 1000;
     while (j.state === "running" && Date.now() < until) { await sleep(Math.min(1000, Math.max(50, until - Date.now()))); j = jload(id) || (pexist(jf(id, "job.json")) ? j : die(2, `no job '${id}' any more.`)); }
     if (j.state === "running") { console.log(describe(j, 5, true)); process.exit(14); }
-    result();
+    finish(j);
   } else {
     if (j.state !== "running") { console.log(`Job ${id} isn't running (${j.state}).`); return; }
     console.log(await stopJob(j));

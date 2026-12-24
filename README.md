@@ -147,7 +147,7 @@ subhub ask <sub|auto> <model|default> <<'SUBHUB_BRIEF_END'
 SUBHUB_BRIEF_END
 ```
 
-`--in <folder>` runs the sub in another folder. `--brief-file <file>` reads the brief from a file.
+`--in <folder>` runs the sub in another folder. `--brief-file <file>` reads the brief from a file. It can also come in on stdin (`make-brief | subhub ask …`): SubHub waits up to 60 seconds for it to begin (`SUBHUB_STDIN` seconds).
 
 ## Jobs, progress and follow-ups
 

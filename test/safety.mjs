@@ -51,14 +51,17 @@ function home(more = "") {
 const DROP = /^(CLAUDE|CODEX|SUBHUB|OLLAMA|ANTHROPIC|OPENAI|AGY_|XDG_|OPENCODE|KILO|COPILOT|GEMINI|ANTIGRAVITY|CURSOR|GROK|QWEN|KIRO|KIMI|CLINE|AI_AGENT$|AGENT$)/i;
 // Windows: without PowerShell on PATH, install can't add a throwaway folder to the real user PATH (a throwaway home doesn't redirect that)
 const PATHS = (process.env.PATH || "").split(path.delimiter).filter((d) => !/WindowsPowerShell/i.test(d)).join(path.delimiter);
-function sh(H, args, { env = {}, engine = ENGINE, cwd = H, slow = false } = {}) {
+/** feed: what comes in on stdin, as [milliseconds to wait, text] parts. slow: starts reading the output late. */
+function sh(H, args, { env = {}, engine = ENGINE, cwd = H, slow = false, feed } = {}) {
   const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !DROP.test(k) && !/^path$/i.test(k)));
   return new Promise((resolve) => {
-    const c = spawn(process.execPath, [engine, ...args], { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...base, HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), LOCALAPPDATA: path.join(H, "AppData", "Local"), PATH: path.join(H, ".local", "bin") + path.delimiter + PATHS, OLLAMA_HOST: "127.0.0.1:9", ...env } });
+    const c = spawn(process.execPath, [engine, ...args], { cwd, windowsHide: true, stdio: [feed ? "pipe" : "ignore", "pipe", "pipe"], env: { ...base, HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), LOCALAPPDATA: path.join(H, "AppData", "Local"), PATH: path.join(H, ".local", "bin") + path.delimiter + PATHS, OLLAMA_HOST: "127.0.0.1:9", ...env } });
     const timer = setTimeout(() => { err += `\n(killed after ${LIMIT / 1000}s)`; c.kill("SIGKILL"); }, LIMIT);
+    if (feed) { c.stdin.on("error", () => {}); (async () => { for (const [ms, text] of feed) { await new Promise((q) => setTimeout(q, ms)); c.stdin.write(text); } c.stdin.end(); })(); }
     const out = []; let err = ""; c.stderr.on("data", (d) => (err += d));
-    const read = () => c.stdout.on("data", (d) => out.push(d)); if (slow) setTimeout(read, 1500); else read();
-    c.on("close", (code) => { clearTimeout(timer); resolve({ code, out: Buffer.concat(out).toString(), err }); });
+    // A slow reader listens from the start and only pauses: when a program ends, Node throws away what it had already read for nobody (on Windows with Node 18, all of it).
+    c.stdout.on("data", (d) => out.push(d)); if (slow) { c.stdout.pause(); setTimeout(() => c.stdout.resume(), 1500); }
+    c.on("close", (code) => { clearTimeout(timer); resolve({ code, out: Buffer.concat(out).toString(), err, bytes: c.stdout.bytesRead }); });
   });
 }
 const installed = (H) => path.join(H, ".subhub", "bin", "subhub.mjs");
@@ -396,8 +399,18 @@ const CHECKS = {
     const whole = (r) => r.code === 0 && r.out.length === size + 1 && r.out.endsWith("END\n");
     const a = await sh(H, ["ask", "claude-1", "default", "hi"], { env: { STANDIN_BIG: size }, slow: true }), id = a.err.match(/job (\w+)/)?.[1];
     ok(whole(a), "ask, with a slow reader", `${a.out.length} ${a.err}`);
-    const [b, c] = await Promise.all([sh(H, ["job", "result", id], { slow: true }), sh(H, ["job", "wait", id, "5"])]);
-    ok(whole(b), "job result", b.out.length); ok(whole(c), "job wait", c.out.length);
+    const t0 = Date.now(), timed = async (p) => { const r = await p; return { ...r, ms: Date.now() - t0 }; }, info = (r) => `${r.out.length} characters of ${r.bytes} bytes read, exit ${r.code}, after ${r.ms} ms ${r.err}`;
+    const [c, ...b] = await Promise.all([sh(H, ["job", "wait", id, "5"]), ...[1, 2, 3].map(() => sh(H, ["job", "result", id], { slow: true }))].map(timed));
+    ok(b.every(whole), "job result", b.map(info).join("; ")); ok(whole(c), "job wait", info(c));
+    const J = path.join(H, ".subhub", "jobs", id); fs.rmSync(path.join(J, "answer.txt")); mk(path.join(J, "changes.txt"), " M made.txt"); const gone = await sh(H, ["job", "result", id]);
+    ok(gone.code === 1 && /^\s+M made\.txt\s*$/.test(gone.out) && /answer can't be read .*ENOENT/.test(gone.err), "an answer that can't be read is an error, and the changed files are still named", `${gone.code} ${gone.out} ${gone.err}`);
+  },
+
+  async "a brief on stdin arrives whole, or not at all"(ok) {
+    const H = home(); await sh(H, ["status", "--refresh"]); const jobs = path.join(H, ".subhub", "jobs"), idOf = (r) => r.err.match(/job (\w+)/)?.[1], brief = (r) => rd(path.join(jobs, idOf(r) || "none", "brief.txt")) || "", ask = (feed, ...a) => sh(H, ["ask", ...a], { feed });
+    const big = "word ".repeat(60000) + "END", [late, long, none] = await Promise.all([ask([[700, "PART ONE\n"], [700, "PART TWO"]], "claude-1", "default"), ask([[0, big]], "claude-1", "default"), ask([[300, ""]], "claude-1", "default")]);
+    ok(late.code === 0 && brief(late).includes("PART ONE\nPART TWO"), "one that comes late and in parts", late.err + brief(late)); ok(long.code === 0 && brief(long).includes(big), "one of 300,000 characters", `${long.err} ${brief(long).length}`);
+    ok(none.code === 2 && /there is no brief/.test(none.err) && fs.readdirSync(jobs).length === 2, "none: nothing is started", none.err);
   },
 
   async "an Ollama sub can't cut off a file it only read in part"(ok) {

@@ -164,7 +164,7 @@ else {
   if (brief.includes("SLOW")) for (const s of "ABCDEF") { out.tool("step " + s); await sleep(400); }
   if (brief.includes("EDIT")) fs.writeFileSync("made.txt", "hi");
   const r = resumed ? " resumed:" + resumed : "";
-  out.end(tool === "agy" ? "gemini ran: " + brief.split("\\n")[1] + r + (globalThis.GDIR ? " [dir=" + globalThis.GDIR + " ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]" : " [default ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]") : JSON.stringify({ tool, argv: a, resumed, dir: process.env.CLAUDE_CONFIG_DIR || "default", token: process.env.CLAUDE_CODE_OAUTH_TOKEN || "none", bg: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS || "", codexHome: process.env.CODEX_HOME || "" }));
+  out.end(tool === "agy" ? "gemini ran: " + brief.split("\\n")[1] + r + (globalThis.GDIR ? " [dir=" + globalThis.GDIR + " ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]" : " [default ssh=" + (process.env.SSH_CONNECTION ? "yes" : "no") + "]") : JSON.stringify({ tool, argv: a, size: brief.length, resumed, dir: process.env.CLAUDE_CONFIG_DIR || "default", token: process.env.CLAUDE_CODE_OAUTH_TOKEN || "none", bg: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS || "", codexHome: process.env.CODEX_HOME || "" }));
 }
 }
 `);
@@ -201,11 +201,11 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 // a variable that says who is calling, or where an agent keeps its files, must not reach it: it would leave the throwaway home
 const DROP = /^(CLAUDE|CODEX|SUBHUB|OLLAMA|ANTHROPIC|OPENAI|AGY_|XDG_|OPENCODE|KILO|COPILOT|GEMINI|ANTIGRAVITY|CURSOR|GROK|QWEN|KIRO|KIMI|CLINE|AI_AGENT$|AGENT$|PATH$)/i;
 const baseEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !DROP.test(k))), HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}` };
-const sh = (args, { env = {}, input, cwd = WORK, engine = ENGINE } = {}) => new Promise((resolve) => {
+const sh = (args, { env = {}, input, open = false, cwd = WORK, engine = ENGINE } = {}) => new Promise((resolve) => {
   const [prog, argv] = engine.endsWith(".sh") ? ["sh", [engine]] : engine.endsWith(".cmd") ? ["cmd.exe", ["/d", "/c", engine, ...args]] : [process.execPath, [engine, ...args]];
   const c = spawn(prog, argv, { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
   let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
-  if (input !== undefined) c.stdin.end(input); else c.stdin.end();
+  c.stdin.on("error", (e) => (err += `(stdin: ${e.code})`)); if (!open) c.stdin.end(input);   // a program that ends without reading its input shows up as a failed check, not as a crash of this test
   c.on("close", (code) => resolve({ code, out, err }));
 });
 const WORK = path.join(H, "work"); fs.mkdirSync(WORK);
@@ -262,6 +262,11 @@ r = await sh(["ask", "cursor-1", "auto", "hi"]); ok(r.code === 0 && r.out.includ
   const odd = String.raw`quote "a\\" and "b\" 100% %PATH% ^ (é) | y > z & C:\dir\ end\\`, long = "a word, ".repeat(5000) + "THE END", o = await got(odd), l = await got(long);
   ok(o.includes(odd), "a brief with quotes, backslashes and shell characters arrives unchanged", o); ok(l.includes(long), "a brief of 40,000 characters arrives whole", `${l.length}: ${l.slice(0, 300)}`); }
 r = await sh(["ask", "codex-1", "default", "hi"]); ok(r.code === 0 && r.out.includes("exec"), "codex sub runs");
+{ const long = "a word, ".repeat(20000) + "THE END", got = await Promise.all([claude2, "codex-1", "cursor-1"].map(async (n) => {   // longer than one argument may be on Linux: on stdin, or in the file that the prompt names
+    const x = await sh(["ask", n, n === "cursor-1" ? "auto" : "default"], { input: long }); try {
+      const sent = fs.readFileSync(path.join(H, ".subhub", "jobs", x.err.match(/job (\w+)/)[1], "brief.txt"), "utf8"), o = JSON.parse(x.out.split("\n")[0]), f = o.argv.at(-1).match(/^Read all of the file (.*) first: /)?.[1];
+      return sent.includes(long) && (f ? fs.readFileSync(f, "utf8") === sent : o.size === sent.length) ? "" : `${n}: ${o.size} of ${sent.length} `; } catch (e) { return `${n}: ${e.message} ${x.out.slice(0, 300)} ${x.err.slice(0, 300)} `; } }));
+  ok(!got.join(""), "a brief of 160,000 characters reaches Claude, Codex and Cursor whole", got.join("")); }
 r = await sh(["ask", "gemini-1", "default", "x\nSLEEP"], { env: { SUBHUB_TIMEOUT: "2" } }); ok(r.code === 124, "timeout stops the sub (exit 124)", `${r.code} ${r.err}`);
 
 // 4. pins, on/off, loop guard
@@ -307,6 +312,9 @@ ok(/foreground and wait/.test(fs.readFileSync(path.join(JOBS, id, "brief.txt"), 
 r = await sh(["ask", "--continue", id, "follow up"]); let j2 = {}; try { j2 = JSON.parse(r.out.trim()); } catch {}
 const c1 = jobOf(r);
 ok(r.code === 0 && j2.resumed === m.session && j2.argv.includes("--resume") && j2.argv.includes("opus") && j2.dir.endsWith(".claude-acct2") && meta(c1).parent === id, "continue: Claude gets --resume <session>, same account and model", JSON.stringify(j2));
+{ const q = await sh(["ask", "--continue", id]), n = fs.readdirSync(JOBS).length, late = await sh(["ask", "--continue", id], { open: true, env: { SUBHUB_STDIN: "1" } });
+  ok(q.code === 0 && /Carry on with the task/.test(fs.readFileSync(path.join(JOBS, jobOf(q) || "none", "brief.txt"), "utf8")), "a follow-up without a message carries on", q.out + q.err);
+  ok(late.code === 2 && /nothing came in on stdin within 1 sec/.test(late.err) && fs.readdirSync(JOBS).length === n, "a follow-up whose message hasn't come in time starts nothing (exit 2)", `${late.code} ${late.out} ${late.err}`); }
 r = await sh(["ask", "--continue", c1, "--model", "haiku", "again"]); try { j2 = JSON.parse(r.out.trim()); } catch { j2 = {}; }
 ok(r.code === 0 && j2.resumed === m.session && j2.argv.includes("haiku"), "a follow-up can be continued again, with another model", JSON.stringify(j2));
 for (const [sub, flag] of [["codex-1", "resume"], ["cursor-1", "--resume"]]) {
