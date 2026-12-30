@@ -1,6 +1,6 @@
 {
   "name": "subhub",
   "displayName": "SubHub",
-  "version": "0.11.0-alpha",
+  "version": "0.12.0-alpha",
   "description": "Sub-agents that run on your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama)."
 }

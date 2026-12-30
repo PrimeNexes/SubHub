@@ -145,7 +145,7 @@ const older = (t) => { const n = t + "\n"; return n.replace(MARK, () => `Written
 function badAgent(id, file, text) {
   const own = /\.(toml|json)$/.exec(file)?.[1]; let o; try { o = own === "toml" ? toml(text) : own ? JSON.parse(text) : yaml(text); } catch (e) { return `${file}: ${e.message}`; }
   const body = o.developer_instructions || o.prompt || text.slice(text.indexOf("\n---\n") + 5), about = o.description || "";
-  return [(INLINE.includes(id) ? o.name !== undefined : o.name !== "subhub") && "its name isn't subhub", !/^[ ]*"?description"?( =|:) "/m.test(text) && "its description isn't in double quotes", (about.length < 80 || about.length >= 500) && `its description is ${about.length} characters`,
+  return [(INLINE.includes(id) ? o.name !== undefined : o.name !== "subhub") && "its name isn't subhub", !/^[ ]*"?description"?( =|:) "/m.test(text) && "its description isn't in double quotes", (about.length < 80 || about.length >= 1024) && `its description is ${about.length} characters`,
     MARK.exec(text)?.[2] !== sum(text) && "its checksum doesn't fit", !/subhub(\.cmd)? ask --bg <sub> <model>/.test(body) && "it doesn't say how to ask", !/subhub(\.cmd)? job wait <job id> \d+`/.test(body) && "it doesn't say how to wait"].filter(Boolean).map((x) => `${file}: ${x}`).join("; ");
 }
 /** The commands a harness may run without asking because of SubHub, as its own rules put them; [] when it has none. */
@@ -224,6 +224,21 @@ const CHECKS = {
       if (id !== "cursor") ok(!why && (rules.length > 0) === (!!perm || INLINE.includes(id) || id === "kiro") && rules.every((r) => /subhub(\\?\.cmd)? (list|ask|job|models|usage)\b/.test(r)), `${id}: may run list, ask and job without asking, never update, signin or uninstall`, why || JSON.stringify(rules));   // Cursor's rules name the command only
       const d = await sh(H, ["disconnect", id]), left = diff(t0, tree(H)); ok(d.code === 0 && !left.length, `${id}: disconnect puts everything back exactly`, JSON.stringify([left, d.out, d.err]));
     }));
+  },
+  async "every connected agent knows the subs it can use, and that list stays current"(ok) {
+    const H = everyApp(), reg = path.join(H, ".subhub", "registry.json"), s = (name, provider, dir = "") => ({ name, provider, dir, email: name + "@x.com", org: name, label: "L", state: "ok" });
+    const save = (subs) => mk(reg, JSON.stringify({ refreshed: Date.now(), subs })), all = [s("claude-1", "claude"), s("claude-2", "claude", path.join(H, ".claude-work")), s("codex-1", "codex"), s("gemini-1", "gemini"), { ...s("cursor-1", "cursor"), state: "signedout" }];
+    const native = IDS.filter((id) => WRITES[id][0]), text = (id) => rd(path.join(H, WRITES[id][0])), has = (id) => ["claude-1", "claude-2", "codex-1", "gemini-1", "cursor-1"].filter((n) => text(id).includes(n + " (")).join();
+    save(all); await sh(H, ["connect", "all"]); const own = { claude: "claude-2,codex-1,gemini-1", codex: "claude-1,claude-2,gemini-1", gemini: "claude-1,claude-2,codex-1" }, bad = native.filter((id) => has(id) !== (own[id] || "claude-1,claude-2,codex-1,gemini-1"));
+    ok(!bad.length && native.every((id) => text(id).includes("Use it proactively, without being asked")), "each names the ready subs, not its own account or a signed-out one, and says to use them unasked", JSON.stringify(bad.map((id) => [id, has(id)])));
+    const fine = async (what, want) => { const a = await agentsOf(H), w = native.filter((id) => badAgent(id, WRITES[id][0], text(id)) || a[id].state !== "on" || !want(text(id), id)); ok(!w.length, what, JSON.stringify(w.map((id) => [id, a[id].state, badAgent(id, WRITES[id][0], text(id))]))); };
+    await sh(H, ["set", "claude-2", "use_for", `Say "hi": it's\nC:\\x`]); await fine("set use_for shows in every agent at once, whatever is in it", (t) => t.includes("claude-2 (Say") && !t.includes("Claude Code on its own usage limit: big side tasks, or when another account is near its limit); codex"));
+    await sh(H, ["off", "claude-2"]); await fine("an off sub is gone from every agent", (t) => !t.includes("claude-2 ("));
+    await sh(H, ["on", "claude-2"]); await sh(H, ["remove", "claude-2"]); await fine("and so is a removed one", (t) => !t.includes("claude-2 ("));
+    save(Array.from({ length: 30 }, (_, i) => s("codex-" + (i + 1), "codex", path.join(H, "c" + i)))); await sh(H, ["list"]); await fine("with 30 subs the description stays short and says there are more", (t) => /\d+ more in `subhub list`/.test(t));
+    const f = path.join(H, WRITES.claude[0]), mine = text("claude").replace("SubHub's relay", "my relay"), old = older(text("codex")); mk(f, mine); mk(path.join(H, WRITES.codex[0]), old); await sh(H, ["off", "codex-1"]);
+    ok(text("claude") === mine && text("codex") === old, "a file the user changed, or another version wrote, is left for connect and install");
+    const cfg = path.join(H, ".subhub", "config.json"), was = text("cursor"); mk(cfg, "{oops"); await sh(H, ["list"]); ok(text("cursor") === was, "settings that can't be read change nothing");
   },
   async "connect all, --ask, --show and off again on a new computer"(ok) {
     const H = everyApp(), t0 = tree(H), all = IDS.flatMap(writes), rules = IDS.flatMap(rulesOf);

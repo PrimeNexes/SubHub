@@ -9,7 +9,7 @@ disable-model-invocation: true
 Do only what the user asked. Start with `subhub status`: the accounts ("subs") and whether they work, the agents that can start SubHub's sub-agent, and anything that needs fixing. If `subhub` isn't found, use `~/.subhub/bin/subhub`. On a Mac the SubHub app does all of this too.
 
 ## Agents: where SubHub's sub-agent shows up
-Connecting an agent writes one sub-agent called `subhub` in that agent's own format and folder (Claude Code, Codex, Cursor and Antigravity also get the skills). The agent sees it next to its built-in sub-agents and starts it when it, or the user, wants to. SubHub adds no hooks and writes nothing in CLAUDE.md or AGENTS.md.
+Connecting an agent writes one sub-agent called `subhub` in that agent's own format and folder (Claude Code, Codex, Cursor and Antigravity also get the skills). The agent sees it next to its built-in sub-agents, with a list of the subs and what each is for, and starts it on its own when a task suits a sub, or when the user asks. SubHub keeps that list up to date. SubHub adds no hooks and writes nothing in CLAUDE.md or AGENTS.md.
 
 - `subhub connect <agent…>` and `subhub disconnect <agent…>`; `all` is every agent on this computer. The names: `claude codex cursor gemini` (Antigravity) `opencode copilot gemini-cli grok droid qwen kiro kimi goose kilo devin auggie junie cline shared` (Amp, Crush, Pi, Warp and Zed, through the shared skills folder).
 - `subhub connect <agent> --show` prints exactly what would be written, and writes nothing. Offer it when the user wants to know first.
@@ -29,7 +29,7 @@ The user runs sign-ins in a terminal: they open a browser.
 ## What each sub is for
 | Command | What it sets |
 |---|---|
-| `subhub set <sub> use_for "<one sentence>"` | what agents should use it for |
+| `subhub set <sub> use_for "<one sentence>"` | what agents should use it for; they see it at the start of every session |
 | `subhub set <sub> model <id>` | the model used for `default` (`subhub models <sub>` lists them) |
 | `subhub set <sub> notes "<text>"` | added to every brief for this sub, under 2,000 characters |
 | `subhub set notes "<text>"` | added to every brief for every sub, for example an answer style |
