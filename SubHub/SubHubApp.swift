@@ -26,7 +26,8 @@ struct MainView: View {
     var body: some View {
         Group {
             switch hub.phase {
-            case .loading: ProgressView("Looking at your accounts…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loading:
+                VStack(spacing: 14) { Logo(size: 72); ProgressView("Looking at your accounts…").controlSize(.small) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             case .missing: SetupView(old: nil)
             case .outdated(let v): SetupView(old: v)
             case .broken(let why):
@@ -43,19 +44,17 @@ struct MainView: View {
                     detail.safeAreaInset(edge: .top, spacing: 0) {
                         if let why = hub.stale {
                             Notice(text: "This may be out of date. SubHub couldn't look at your accounts: \(why)") {
-                                Button("Try Again") { Task { await hub.refresh(force: true) } }.disabled(!hub.working.isEmpty)
+                                Button("Try Again") { Task { await hub.refresh(force: true) } }.disabled(hub.busy)
                             }.padding(12)
                         }
                     }
                 }
             }
         }
-        .alert("SubHub", isPresented: Binding(get: { hub.message != nil }, set: { if !$0 { hub.message = nil } })) {
-            Button("OK") {}
-        } message: { Text(hub.message ?? "") }
+        .tells { !SettingsView.keys.contains($0) }
         .task { await hub.follow() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if hub.phase != .loading, hub.working.isEmpty { Task { await hub.refresh() } }
+            if hub.phase != .loading, !hub.busy, hub.looking == 0 { Task { await hub.refresh() } }
         }
     }
 
@@ -93,7 +92,7 @@ struct Sidebar: View {
         .safeAreaInset(edge: .bottom) {
             if hub.canUpdate {
                 Button("Update SubHub to \(bundledVersion)") { Task { await hub.install() } }
-                    .disabled(!hub.working.isEmpty).padding(10)
+                    .disabled(hub.busy).padding(10)
             }
         }
     }
@@ -117,6 +116,7 @@ struct SetupView: View {
     let old: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            Logo(size: 80).padding(.leading, -8)
             Text(old == nil ? "Set up SubHub" : "Update SubHub").font(.largeTitle.bold())
             Text(old == nil
                  ? "SubHub gives your AI agents one more sub-agent. When an agent starts it, the task runs on another of your AI accounts."
@@ -166,6 +166,20 @@ struct AddAccountMenu: View {
 
 // MARK: pieces every page uses
 
+/// SubHub's own icon.
+struct Logo: View {
+    let size: CGFloat
+    var body: some View { Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: size, height: size).accessibilityHidden(true) }
+}
+/// Shows what a change had to say in the window it was made in.
+private struct Tells: ViewModifier {
+    @Environment(Hub.self) private var hub
+    let mine: (String) -> Bool
+    func body(content: Content) -> some View {
+        content.alert("SubHub", isPresented: Binding(get: { hub.message.map { mine($0.key) } ?? false }, set: { if !$0 { hub.message = nil } })) { Button("OK") {} } message: { Text(hub.message?.text ?? "") }
+    }
+}
+extension View { func tells(_ mine: @escaping (String) -> Bool) -> some View { modifier(Tells(mine: mine)) } }
 /// The app's own icon when it's on this Mac, else its first letter.
 struct AppIcon: View {
     let id: String; let name: String; var size: CGFloat = 28
@@ -173,14 +187,20 @@ struct AppIcon: View {
         "claude": ["Claude"], "codex": ["Codex", "ChatGPT"], "cursor": ["Cursor"], "gemini": ["Antigravity", "Antigravity IDE"], "ollama": ["Ollama"],
         "copilot": ["Visual Studio Code"], "kiro": ["Kiro"], "goose": ["Goose"], "devin": ["Devin", "Windsurf"], "shared": ["Zed", "Warp"], "opencode": ["OpenCode"], "droid": ["Factory"],
     ]
+    private static let tints: [String: Color] = ["claude": .orange, "codex": .teal, "cursor": .indigo, "gemini": .blue, "opencode": .brown, "copilot": .purple, "kiro": .purple, "goose": .cyan, "devin": .mint, "droid": .orange, "qwen": .indigo, "gemini-cli": .blue, "kilo": .yellow, "junie": .pink, "auggie": .green]
+    /// Looked up once: a page draws these many times.
+    @MainActor private static var known: [String: NSImage?] = [:]
     private var image: NSImage? {
-        (Self.apps[id] ?? []).map { "/Applications/\($0).app" }.first { FileManager.default.fileExists(atPath: $0) }.map { NSWorkspace.shared.icon(forFile: $0) }
+        if let seen = Self.known[id] { return seen }
+        let app = (Self.apps[id] ?? []).flatMap { ["/Applications/\($0).app", home + "/Applications/\($0).app"] }.first { FileManager.default.fileExists(atPath: $0) }
+        let image = app.map { NSWorkspace.shared.icon(forFile: $0) }; Self.known.updateValue(image, forKey: id); return image
     }
     var body: some View {
         if let image { Image(nsImage: image).resizable().frame(width: size, height: size) }
         else {
-            Text(name.prefix(1).uppercased()).font(.system(size: size * 0.5, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
-                .frame(width: size, height: size).background(.quaternary, in: RoundedRectangle(cornerRadius: size * 0.24))
+            Text(name.prefix(1).uppercased()).font(.system(size: size * 0.5, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                .frame(width: size * 0.84, height: size * 0.84).background((Self.tints[id] ?? .gray).gradient, in: RoundedRectangle(cornerRadius: size * 0.2, style: .continuous))
+                .frame(width: size, height: size)   // app icons have a margin of their own
         }
     }
 }
@@ -208,16 +228,20 @@ extension Agent {
     }
     var summary: String { state == "update" ? "Connected, needs an update" : connected ? (last.map { "Connected, last used \(ago($0.started))" } ?? "Connected") : "Not connected" }
 }
-/// A switch that shows a spinner while its change is being made.
+/// A switch that stays where it was put while its change is made, with a spinner when that takes long.
 struct Switch: View {
     @Environment(Hub.self) private var hub
     let label: String; let key: String; let on: Bool; let set: (Bool) async -> Void
+    @State private var wanted: Bool?
+    @State private var slow = false
     var body: some View {
+        let busy = hub.working.contains(key)
         HStack(spacing: 6) {
-            if hub.working.contains(key) { ProgressView().controlSize(.small) }
-            Toggle(label, isOn: Binding(get: { on }, set: { v in Task { await set(v) } })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(hub.working.contains(key)).accessibilityLabel(label)
+            if slow { ProgressView().controlSize(.small) }
+            Toggle(label, isOn: Binding(get: { wanted ?? on }, set: { v in wanted = v; Task { await set(v); wanted = nil } })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .disabled(busy).accessibilityLabel(label)
         }
+        .task(id: busy) { slow = false; if busy { try? await Task.sleep(for: .seconds(0.4)); slow = !Task.isCancelled } }
     }
 }
 /// The top of an agent's or account's page.
