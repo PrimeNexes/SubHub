@@ -15,6 +15,7 @@ struct AgentView: View {
     private var recent: [Job] { hub.jobs.filter { $0.from == agent.id }.prefix(5).map { $0 } }
 
     var body: some View {
+        let _ = hub.now
         Form {
             Section {
                 PageHeader(icon: agent.id, name: agent.name, detail: "", dot: agent.dot, state: agent.summary) {
@@ -62,24 +63,31 @@ struct AgentView: View {
                 if agent.via == "plugin" { Text("Connected through \(agent.name)'s own plugin manager, so SubHub wrote no files of its own.").foregroundStyle(.secondary) }
                 else if agent.files.isEmpty { Text("Nothing is written until you connect \(agent.name).").foregroundStyle(.secondary) }
                 Button(agent.connected ? "Show What SubHub Writes…" : "Show What Would Be Written…") {
-                    Task { let r = await run(engine, ["connect", agent.id, "--show"] + (agent.connected && agent.runs == "asks" ? ["--ask"] : [])); preview = Preview(text: r.code == 0 ? r.out : r.err) }
+                    Task { let r = await hub.tell(["connect", agent.id, "--show"] + (agent.connected && agent.runs == "asks" ? ["--ask"] : [])); preview = Preview(text: r.code == 0 ? r.out : r.err) }
                 }
                 if agent.native && !agent.note.isEmpty { Text(agent.note).font(.callout).foregroundStyle(.secondary) }
             }
             if !recent.isEmpty { Section("Last sub-agents") { ForEach(recent) { JobRow(job: $0) } } }
         }
         .formStyle(.grouped).navigationTitle(agent.name)
-        .sheet(item: $preview) { p in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("What SubHub writes for \(agent.name)").font(.headline)
-                ScrollView { Text(p.text).font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10) }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                HStack { Spacer(); Button("Done") { preview = nil }.keyboardShortcut(.defaultAction) }
-            }.padding(20).frame(width: 720, height: 520)
-        }
+        .sheet(item: $preview) { LongText(title: "What SubHub writes for \(agent.name)", text: $0.text) }
     }
     private func reveal(_ f: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f.hasPrefix("~/") ? home + f.dropFirst(1) : f)])
+    }
+}
+
+/// A longer text from a command, in its own sheet: it needs room, and letters of one width.
+struct LongText: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String; let text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            ScrollView { Text(text).font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10) }
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }.padding(20).frame(width: 720, height: 520)
     }
 }
 
@@ -90,14 +98,15 @@ struct AccountView: View {
     @Binding var page: Page?
     @State private var useFor = ""
     @State private var notes = ""
-    @State private var models: [ModelChoice] = []
     @State private var removing = false
 
     private var key: String { "account:" + account.name }
+    private var models: [ModelChoice] { hub.models[account.name] ?? [] }
     private var place: Int { (hub.status?.accounts.firstIndex { $0.name == account.name } ?? 0) + 1 }
     private var count: Int { hub.status?.subs.count ?? 1 }
 
     var body: some View {
+        let _ = hub.now
         Form {
             Section {
                 PageHeader(icon: account.provider, name: account.name, detail: "\(account.email) · \(account.label)", dot: account.mood.dot, state: account.summary) {
@@ -109,11 +118,11 @@ struct AccountView: View {
                         if account.needsSignIn { Button("Sign In…") { hub.signIn([account.name]) }.buttonStyle(.borderedProminent) }
                         else { Button("Sign In Again…") { hub.signIn([account.name]) } }
                     }
-                    Button("Test Now") { Task { await hub.change("check", ["check", account.name], timeout: 200, show: true) } }
-                        .disabled(!account.on || hub.working.contains("check")).help("Free checks first. Where they can't tell, it sends one tiny prompt, which uses a little of the account.")
-                    if hub.working.contains("check") { ProgressView().controlSize(.small) }
+                    Button("Test Now") { Task { await hub.change("check:" + account.name, ["check", account.name], timeout: 200) } }
+                        .disabled(!account.on || hub.working.contains("check:" + account.name)).help("Free checks first. Where they can't tell, it sends one tiny prompt, which uses a little of the account.")
+                    if hub.working.contains("check:" + account.name) { ProgressView().controlSize(.small) }
                     Spacer()
-                    if let t = account.health?.checked { Text("Last known \(ago(t))").font(.callout).foregroundStyle(.secondary) }
+                    if let t = account.health?.checked { Text("Checked \(ago(t))").font(.callout).foregroundStyle(.secondary).help(account.health?.reason ?? "") }
                 }
             }
             Section("Limits") {
@@ -121,7 +130,7 @@ struct AccountView: View {
                     ForEach(Array(w.enumerated()), id: \.offset) { _, x in
                         LabeledContent(x.name) {
                             HStack(spacing: 10) {
-                                UsageBar(used: x.used / 100).frame(width: 140)
+                                UsageBar(used: x.used / 100).frame(width: 150)
                                 Text("\(Int(x.used.rounded()))% used").monospacedDigit().frame(width: 72, alignment: .trailing)
                                 Text(x.resets.map { "resets \(clock($0))" } ?? "").foregroundStyle(.secondary).frame(width: 160, alignment: .leading)
                             }
@@ -137,7 +146,7 @@ struct AccountView: View {
                     ForEach(models) { Text($0.id).tag($0.id) }
                 }
                 TextField("Notes for every task", text: $notes, prompt: Text("For example: answer in under 200 words"), axis: .vertical).lineLimit(2...6)
-                if useFor.trimmed != (account.use_for ?? "") || notes.trimmed != (account.notes ?? "") {
+                if edited {
                     HStack {
                         Spacer()
                         Button("Revert") { load() }
@@ -149,8 +158,8 @@ struct AccountView: View {
                 LabeledContent("Order") {
                     HStack {
                         Text("\(place) of \(count)").monospacedDigit()
-                        Button { Task { await hub.move(account, by: -1) } } label: { Image(systemName: "chevron.up") }.disabled(place == 1 || !hub.working.isEmpty).accessibilityLabel("Try earlier")
-                        Button { Task { await hub.move(account, by: 1) } } label: { Image(systemName: "chevron.down") }.disabled(place == count || !hub.working.isEmpty).accessibilityLabel("Try later")
+                        Button { Task { await hub.move(account, by: -1) } } label: { Image(systemName: "chevron.up") }.disabled(place == 1 || hub.busy).accessibilityLabel("Try earlier")
+                        Button { Task { await hub.move(account, by: 1) } } label: { Image(systemName: "chevron.down") }.disabled(place == count || hub.busy).accessibilityLabel("Try later")
                         if hub.status?.ordered == true { Button("Automatic") { Task { await hub.change("order", ["set", "order"]) } }.help("Order the accounts by free usage again") }
                     }
                 }
@@ -158,19 +167,18 @@ struct AccountView: View {
             Section {
                 Button("Remove from SubHub…", role: .destructive) { removing = true }
                     .confirmationDialog("Remove \(account.name) from SubHub?", isPresented: $removing) {
-                        Button("Remove", role: .destructive) { Task { page = .connections; await hub.change(key, ["remove", account.name]) } }
-                    } message: { Text("Agents can't use it any more. You stay signed in to \(account.email).") }
+                        Button("Remove", role: .destructive) { load(); Task { page = .connections; await hub.change(key, ["remove", account.name]) } }
+                    } message: { Text("Agents can't use it any more\(account.provider == "ollama" ? "" : ", and SubHub won't add it again by itself"). To only pause it, turn it off. You stay signed in to \(account.email).") }
             }
         }
         .formStyle(.grouped).navigationTitle(account.name)
         .onAppear { load() }
+        .onDisappear { if edited, hub.status?.subs.contains(where: { $0.name == account.name }) == true { save() } }   // what was typed isn't lost by going to another page
         .onChange(of: account.use_for) { old, new in if useFor.trimmed == (old ?? "") { useFor = new ?? "" } }   // changed elsewhere, and not being edited here
         .onChange(of: account.notes) { old, new in if notes.trimmed == (old ?? "") { notes = new ?? "" } }
-        .task {
-            let r = await run(engine, ["models", account.name, "--json"], timeout: 30)
-            models = (try? JSONDecoder().decode([ModelChoice].self, from: Data(r.out.utf8))) ?? []
-        }
+        .task { await hub.readModels(account.name) }
     }
+    private var edited: Bool { useFor.trimmed != (account.use_for ?? "") || notes.trimmed != (account.notes ?? "") }
     private func load() { useFor = account.use_for ?? ""; notes = account.notes ?? "" }
     private func save() {
         useFor = useFor.trimmed; notes = notes.trimmed
@@ -187,14 +195,18 @@ struct JobRow: View {
     /// Who started it, when SubHub could tell.
     private var from: String { job.from.flatMap { id in hub.status?.agents.first { $0.id == id }?.name }.map { $0 + " → " } ?? "" }
     var body: some View {
+        let _ = hub.now
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Group {
                 if job.running { ProgressView().controlSize(.mini) }
                 else { Image(systemName: job.state == "done" ? "checkmark.circle" : "xmark.circle").foregroundStyle(job.state == "done" ? .green : .orange) }
             }.frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(job.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Job \(job.id)").lineLimit(1)
-                Text("\(from)\(job.sub) · \(job.outcome) · \(ago(job.started))").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(job.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Job \(job.id)").lineLimit(1); Spacer(minLength: 4)
+                    Text(short(job.started)).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize().help(clock(job.started)).accessibilityLabel(ago(job.started))
+                }
+                Text("\(from)\(job.sub)\(job.state == "done" ? "" : " · " + job.outcome)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }.accessibilityElement(children: .combine)
     }
@@ -225,31 +237,40 @@ struct ActivityView: View {
 private struct JobView: View {
     @Environment(Hub.self) private var hub
     let job: Job
-    @State private var text = ""
+    /// What it did or answered. nil until that is read.
+    @State private var text: String?
+    @State private var shown = AttributedString()
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 12) {
+                if let s = hub.status?.subs.first(where: { $0.name == job.sub }) { AppIcon(id: s.provider, name: s.name, size: 36) }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(job.title ?? "Job \(job.id)").font(.headline).lineLimit(2)
-                    Text([job.outcome, job.sub, job.model, job.ended.map { "took \(Duration.seconds(max(0, $0 - job.started) / 1000).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow)))" }].compactMap { $0 }.joined(separator: " · "))
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text(job.title ?? "Job \(job.id)").font(.title3.weight(.semibold)).lineLimit(2)
+                    TimelineView(.periodic(from: .now, by: job.running ? 1 : 3600)) { now in
+                        Text([job.outcome, job.sub, job.model == "default" ? nil : job.model, "\(job.running ? "for" : "took") \(took(job.started, job.ended ?? now.date.timeIntervalSince1970 * 1000))"].compactMap { $0 }.joined(separator: " · "))
+                            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    }
                     if let f = job.folder { Text(tilde(f)).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
                 }
                 Spacer()
                 if job.running { Button("Stop") { Task { await hub.change("job:" + job.id, ["job", "stop", job.id]) } }.disabled(hub.working.contains("job:" + job.id)) }
-                else { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }.disabled(text.isEmpty) }
+                else { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text ?? "", forType: .string) }.disabled(text?.isEmpty != false) }
             }
-            ScrollView {
-                Text(text.isEmpty ? (job.running ? "Waiting for the first step…" : "No answer was recorded.") : text)
-                    .font(job.running ? .callout.monospaced() : .body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            GeometryReader { room in ScrollView {
+                Group { if text == nil { Color.clear.frame(height: 1) } else if text == "" { Text(job.running ? "Waiting for the first step…" : "No answer was recorded.").foregroundStyle(.secondary) } else { Text(shown).lineSpacing(3) } }
+                    .font(job.running ? .callout.monospaced() : .body).textSelection(.enabled).padding(14).frame(maxWidth: .infinity, minHeight: room.size.height, alignment: .topLeading)
             }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .defaultScrollAnchor(job.running ? .bottom : .top).id(job.running) }   // follows the newest step; an answer starts at its top
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
         }
         .padding(16)
         .task(id: job.state) {
             repeat {
-                let r = await run(engine, job.running ? ["job", "tail", job.id, "200"] : ["job", "result", job.id])
-                text = [r.out, job.running ? "" : r.err].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+                if !job.running || NSApp.occlusionState.contains(.visible) {
+                    let r = await hub.tell(job.running ? ["job", "tail", job.id, "200"] : ["job", "result", job.id])
+                    let new = [r.out, job.running ? "" : r.err].map(\.trimmed).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    if new != text || !job.running { text = new; shown = job.running ? AttributedString(new) : markdown(new) }
+                }
                 if job.running { try? await Task.sleep(for: .seconds(2)) }
             } while job.running && !Task.isCancelled
         }
@@ -259,6 +280,8 @@ private struct JobView: View {
 // MARK: settings
 
 struct SettingsView: View {
+    /// The changes made here. What they say shows here too.
+    static let keys = ["tracking", "notes", "update", "uninstall"]
     @Environment(Hub.self) private var hub
     @State private var notes = ""
     @State private var leaving = false
@@ -274,7 +297,7 @@ struct SettingsView: View {
                 } footer: { Text("This adds a step to Claude Code's status line. Your own status line still shows. Claude Pro and Max only.") }
                 Section {
                     TextField("Notes for every task", text: $notes, prompt: Text("For example: answer in English"), axis: .vertical).lineLimit(2...6)
-                    if notes.trimmed != (s.notes ?? "") { HStack { Spacer(); Button("Save") { notes = notes.trimmed; Task { await hub.change("notes", ["set", "notes"] + (notes.isEmpty ? [] : [notes])) } }.disabled(hub.working.contains("notes")) } }
+                    if notes.trimmed != (s.notes ?? "") { HStack { Spacer(); Button("Save") { save() }.disabled(hub.working.contains("notes")) } }
                 } footer: { Text("SubHub adds them to every task, on every account.") }
                 Section {
                     LabeledContent("Agents' command-line tools") {
@@ -297,7 +320,13 @@ struct SettingsView: View {
             } else { Text("Set up SubHub in its main window first.").foregroundStyle(.secondary) }
         }
         .formStyle(.grouped).frame(width: 520).fixedSize(horizontal: false, vertical: true)
+        .tells { Self.keys.contains($0) }
+        .sheet(isPresented: Binding(get: { hub.report != nil }, set: { if !$0 { hub.report = nil } })) {
+            LongText(title: hub.report?.key == "update" ? "What Update All did" : "SubHub is uninstalled", text: hub.report?.text ?? "")
+        }
         .onAppear { notes = hub.status?.notes ?? "" }
+        .onDisappear { if let s = hub.status, notes.trimmed != (s.notes ?? "") { save() } }
         .onChange(of: hub.status?.notes) { old, new in if notes.trimmed == (old ?? "") { notes = new ?? "" } }
     }
+    private func save() { notes = notes.trimmed; Task { await hub.change("notes", ["set", "notes"] + (notes.isEmpty ? [] : [notes])) } }
 }

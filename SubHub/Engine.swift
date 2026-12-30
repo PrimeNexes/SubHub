@@ -13,8 +13,8 @@ let bundledRepo = Bundle.main.resourcePath.map { $0 + "/subhub" } ?? ""
 // MARK: what `subhub status --json` and `subhub jobs --json` say
 
 /// An AI app that can start SubHub's sub-agent.
-struct Agent: Decodable, Identifiable {
-    struct Last: Decodable { var job: String; var sub: String; var started: Double; var state: String }
+struct Agent: Decodable, Equatable, Identifiable {
+    struct Last: Decodable, Equatable { var job: String; var sub: String; var started: Double; var state: String }
     var id: String; var name: String; var installed: Bool; var connected: Bool
     /// off, on, or update (connected by another version, or a file is missing).
     var state: String
@@ -25,13 +25,13 @@ struct Agent: Decodable, Identifiable {
     /// free: runs subhub without asking. asks: asks first, and SubHub can change it. user: only the user can, see hint.
     var runs: String
     /// Entries SubHub added to the agent's own settings file.
-    struct Allowed: Decodable { var file: String; var rules: [String] }
+    struct Allowed: Decodable, Equatable { var file: String; var rules: [String] }
     var allowed: Allowed?
     var files: [String]; var agentFile: String; var hint: String; var note: String; var message: String; var last: Last?
 }
 
 /// One limit window of an account: how much is used and when it resets.
-struct UsageWindow: Decodable {
+struct UsageWindow: Decodable, Equatable {
     var id: String; var label: String; var group: String?; var used: Double; var resets: Double?
     /// "Claude/GPT · 5 hours". The label may start with the group's name already.
     var name: String {
@@ -39,12 +39,16 @@ struct UsageWindow: Decodable {
         return [g, ["5h": "5 hours", "7d": "7 days"][l] ?? l].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
-struct Usage: Decodable { var windows: [UsageWindow]; var left: Double?; var seen: Double? }
+struct Usage: Decodable, Equatable {
+    var windows: [UsageWindow]; var left: Double?; var seen: Double?
+    /// The limit that runs out first. The ones of a model group and of extra spending don't stop the account.
+    var tightest: UsageWindow? { windows.filter { ($0.group ?? "").isEmpty && $0.id != "spend" }.max { $0.used < $1.used } }
+}
 /// Whether a signed-in account really works, learned from real runs and from `subhub check`.
-struct Health: Decodable { var state: String; var reason: String?; var checked: Double?; var resets: Double?; var usable: Bool? }
+struct Health: Decodable, Equatable { var state: String; var reason: String?; var checked: Double?; var resets: Double?; var usable: Bool? }
 
 /// An AI account that sub-agents run on (a "sub").
-struct Account: Decodable, Identifiable {
+struct Account: Decodable, Equatable, Identifiable {
     var name: String; var provider: String; var folder: String?; var email: String; var label: String; var state: String; var on: Bool
     var use_for: String?; var use_for_default: String?; var model: String?; var notes: String?
     var health: Health?; var usage: Usage?
@@ -89,21 +93,21 @@ struct Account: Decodable, Identifiable {
     var reason: String { state == "ok" && mood != .good ? (health?.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : "" }
 }
 /// A Claude account seen on this Mac that has no sign-in of its own yet.
-struct FoundAccount: Decodable, Identifiable {
+struct FoundAccount: Decodable, Equatable, Identifiable {
     var email: String; var org: String; var orgName: String; var type: String
     var id: String { email + "|" + org }
     var label: String { ["team", "enterprise"].contains(type) ? "Team · \(orgName)" : "Personal" }
 }
-struct Status: Decodable {
-    struct Engine: Decodable { var drift: [String]? }
-    struct Tracking: Decodable { var wanted: Bool; var on: [String]; var off: [String] }
+struct Status: Decodable, Equatable {
+    struct Engine: Decodable, Equatable { var drift: [String]? }
+    struct Tracking: Decodable, Equatable { var wanted: Bool; var on: [String]; var off: [String] }
     var version: String; var subs: [Account]; var agents: [Agent]; var found: [FoundAccount]
     var engine: Engine?; var statusline: Tracking?; var order: [String]?; var ordered: Bool?; var notes: String?
     /// The accounts in the order SubHub tries them.
     var accounts: [Account] { let o = order ?? []; return subs.sorted { (o.firstIndex(of: $0.name) ?? o.count) < (o.firstIndex(of: $1.name) ?? o.count) } }
 }
 /// One task a sub-agent handed to an account.
-struct Job: Decodable, Identifiable {
+struct Job: Decodable, Equatable, Identifiable {
     var id: String; var sub: String; var model: String?; var folder: String?; var title: String?; var state: String; var code: Int?
     var started: Double; var ended: Double?; var from: String?
     var running: Bool { state == "running" }
@@ -111,7 +115,7 @@ struct Job: Decodable, Identifiable {
         ["running": "Running", "done": "Done", "failed": "Failed", "timeout": "Timed out", "stalled": "Stopped, it was stuck", "stopped": "Stopped", "interrupted": "Interrupted"][state] ?? state
     }
 }
-struct ModelChoice: Decodable, Identifiable { var id: String; var about: String }
+struct ModelChoice: Decodable, Equatable, Identifiable { var id: String; var about: String }
 
 // MARK: small helpers
 
@@ -123,6 +127,15 @@ func clock(_ ms: Double) -> String {
 func ago(_ ms: Double) -> String {
     let d = Date(timeIntervalSince1970: ms / 1000)
     return Date().timeIntervalSince(d) < 60 ? "just now" : d.formatted(.relative(presentation: .named))
+}
+/// "2m ago", "3h ago", "5d ago": for a narrow place.
+func short(_ ms: Double) -> String {
+    let s = Int(Date().timeIntervalSince1970 - ms / 1000)
+    return s < 60 ? "just now" : s < 3600 ? "\(s / 60)m ago" : s < 86400 ? "\(s / 3600)h ago" : "\(s / 86400)d ago"
+}
+/// "1m 32s" between two moments.
+func took(_ from: Double, _ to: Double) -> String {
+    Duration.seconds(max(0, to - from) / 1000).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow))
 }
 extension String { var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) } }
 /// A path the way people write it, with ~ for the home folder.
@@ -200,17 +213,37 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
     var jobs: [Job] = []
     /// What is being changed right now ("agent:codex", "account:claude-2", "install"…), so its own switch shows it.
     var working: Set<String> = []
-    var message: String?
+    /// Something is being changed. Testing accounts and updating the agents' tools take long and stop nothing else.
+    var busy: Bool { working.contains { $0 != "update" && !$0.hasPrefix("check:") } }
+    /// Something to tell the user, and the change it's about, so that the window it was made in shows it.
+    struct Said { var key: String; var text: String }
+    var message: Said?
+    /// What a longer command printed. Only the ones in Settings have that.
+    var report: Said?
+    /// Each account's models, as last read.
+    var models: [String: [ModelChoice]] = [:]
     /// Why the last look at the accounts gave nothing, while the window still shows the one before it.
     var stale: String?
     /// The app's copy is newer than the installed one. An older copy never replaces a newer one.
     var canUpdate: Bool { status.map { newer(bundledVersion, than: $0.version) } ?? false }
     var running: [Job] { jobs.filter(\.running) }
 
+    /// Moves on once a minute, so that pages with "2m ago" on them are drawn again.
+    private(set) var now = Date()
     private var stamp = ""
     private var asked = 0   // looks started, and the latest one whose answer is on screen
     private var shown = 0
     private var last: Task<Void, Never>?
+    /// How many looks that may ask every account are under way. One is enough.
+    @ObservationIgnored private(set) var looking = 0
+    /// The user's shell, asked once at launch. All that runs `subhub` waits for it: without its folders a change could go where the agent doesn't look.
+    private let shell = Task { await readShell() }
+
+    /// Runs subhub and returns what it said.
+    func tell(_ args: [String], timeout: Double = 60) async -> RunResult { await shell.value; return await run(engine, args, timeout: timeout) }
+    /// What the window showed last, kept with SubHub's own files, so that the next launch shows it at once.
+    private func kept(_ name: String) -> URL { URL(fileURLWithPath: home + "/.subhub/cache/app-\(name).json") }
+    private func recall<T: Decodable>(_ name: String) -> T? { (try? Data(contentsOf: kept(name))).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
 
     /// Changes when a terminal or an agent changed the settings, the accounts or the jobs, so the window follows.
     private func filesStamp() -> String {
@@ -219,36 +252,54 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         }.joined(separator: "|")
     }
     func follow() async {
-        await readShell(); await refresh(cached: true); await refresh()   // first what it knew last time, at once
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(3))
-            guard working.isEmpty else { continue }
-            if filesStamp() != stamp { await refresh() } else if !running.isEmpty { await refreshJobs() }
+        if FileManager.default.isExecutableFile(atPath: engine), let s: Status = recall("status") { status = s; jobs = recall("jobs") ?? []; phase = .ready } else { await refresh(cached: true) }
+        await refresh()
+        var looked = Date()
+        for tick in 1... {
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled { return }
+            guard !busy, NSApp.occlusionState.contains(.visible) else { continue }   // no work while nobody sees the window
+            // once a minute too: a limit ends, and "2m ago" grows old, without any file changing
+            if filesStamp() != stamp || looked.timeIntervalSinceNow < -60 { looked = Date(); now = looked; await refresh(cached: true) } else if !running.isEmpty, tick % 3 == 0 { await refreshJobs() }
         }
     }
+    /// Reads everything again. cached: without asking the accounts, which can take seconds; force: asks them all, even if that was a moment ago.
     func refresh(force: Bool = false, cached: Bool = false) async {
-        guard FileManager.default.isExecutableFile(atPath: engine) else { status = nil; stale = nil; jobs = []; phase = .missing; stamp = filesStamp(); return }
+        guard FileManager.default.isExecutableFile(atPath: engine) else {
+            asked += 1; shown = asked   // counts as an answer: a look from before an uninstall says nothing any more
+            status = nil; stale = nil; jobs = []; phase = .missing; stamp = filesStamp(); return
+        }
+        // While Update All replaces the agents' tools, an account can look signed out: they are asked again when it's done.
+        let updating = working.contains("update"), force = force && !updating, cached = cached || updating
         if force { working.insert("refresh") }
-        defer { if force { working.remove("refresh") } }
-        asked += 1; let mine = asked
+        if !cached { looking += 1 }
+        defer { if force { working.remove("refresh") }; if !cached { looking -= 1 } }
+        asked += 1; let mine = asked, before = filesStamp()   // what changes while it looks counts as new
+        async let list: Void = refreshJobs()
         // Looking at every account can take a minute or more: a slow command-line tool holds up the answer.
-        let r = await run(engine, ["status", "--json"] + (force ? ["--refresh"] : cached ? ["--cached"] : []), timeout: 300), data = Data(r.out.utf8)
+        let r = await tell(["status", "--json"] + (force ? ["--refresh"] : cached ? ["--cached"] : []), timeout: 300), data = Data(r.out.utf8)
+        await list
         guard mine > shown else { return }   // a later look has answered already
-        shown = mine
+        shown = mine; stamp = before
         struct Head: Decodable { var version: String }
-        if let s = try? JSONDecoder().decode(Status.self, from: data) { status = s; stale = nil; phase = .ready }
+        if let s = try? JSONDecoder().decode(Status.self, from: data) {
+            if s != status { status = s; try? data.write(to: kept("status"), options: .atomic) }   // the same again would redraw every page for nothing
+            stale = nil; phase = .ready
+        }
         else if let h = try? JSONDecoder().decode(Head.self, from: data), newer(bundledVersion, than: h.version) { status = nil; phase = .outdated(h.version) }
-        else if cached { return }
+        else if cached && phase == .loading { return }   // the full look comes next
         else {
             let why = String((r.err.isEmpty ? r.out : r.err).trimmed.prefix(400))
             if status == nil { phase = .broken(why) } else { stale = why.isEmpty ? "it gave no answer in time" : why }
         }
-        if phase == .ready { await refreshJobs() }
-        stamp = filesStamp()
     }
     func refreshJobs() async {
-        let r = await run(engine, ["jobs", "--json"])
-        if let j = try? JSONDecoder().decode([Job].self, from: Data(r.out.utf8)) { jobs = j }
+        let data = Data(await tell(["jobs", "--json"]).out.utf8)
+        if let j = try? JSONDecoder().decode([Job].self, from: data), j != jobs { jobs = j; try? data.write(to: kept("jobs"), options: .atomic) }
+    }
+    func readModels(_ account: String) async {
+        let r = await tell(["models", account, "--json"], timeout: 30)
+        if let m = try? JSONDecoder().decode([ModelChoice].self, from: Data(r.out.utf8)) { models[account] = m }
     }
 
     /// Runs a subhub command that changes something, then reads the new state. Those that write settings go one after another;
@@ -258,10 +309,10 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         let queued = !["job", "check", "update"].contains(args.first), before = queued ? last : nil
         let mine = Task {
             await before?.value
-            let r = await run(engine, args, timeout: timeout), said = Self.said(r)
+            let r = await tell(args, timeout: timeout), said = Self.said(r), text = Said(key: key, text: said.isEmpty ? "subhub \(args.first ?? "") stopped with code \(r.code) and gave no reason." : said)
             // a warning counts too: something wasn't changed, or was kept as a copy
-            if r.code != 0 || show || !r.err.trimmed.isEmpty { message = said.isEmpty ? "subhub \(args.first ?? "") stopped with code \(r.code) and gave no reason." : said }
-            await refresh()
+            if show { report = text } else if r.code != 0 || !r.err.trimmed.isEmpty { message = text }
+            await refresh(cached: true)
         }
         if queued { last = mine }
         await mine.value
@@ -283,12 +334,13 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
     func install() async {
         working.insert("install"); defer { working.remove("install") }
         let there = (try? String(contentsOfFile: engine + ".mjs", encoding: .utf8))?.firstMatch(of: #/const VERSION = "([^"]+)"/#).map { String($0.1) } ?? ""
-        if newer(there, than: bundledVersion) { message = "SubHub \(there) is installed, which is newer than this app. Update the app instead."; return }
+        if newer(there, than: bundledVersion) { message = Said(key: "install", text: "SubHub \(there) is installed, which is newer than this app. Update the app instead."); return }
+        await shell.value
         let r = await run("/bin/sh", [bundledRepo + "/install.sh"], timeout: 300)
         await refresh()
         if r.code != 0 {
             let done = phase == .ready && status?.version == bundledVersion
-            message = (done ? "SubHub \(bundledVersion) is installed, but something needs your attention.\n" : "SubHub couldn't be installed.\n") + Self.said(r)
+            message = Said(key: "install", text: (done ? "SubHub \(bundledVersion) is installed, but something needs your attention.\n" : "SubHub couldn't be installed.\n") + Self.said(r))
         }
     }
     /// Sign-ins are interactive: they run in Terminal, where the user sees the command first.
@@ -299,6 +351,6 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
             try text.write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        } catch { message = "Couldn't open Terminal for the sign-in: \(error.localizedDescription)" }
+        } catch { message = Said(key: "signin", text: "Couldn't open Terminal for the sign-in: \(error.localizedDescription)") }
     }
 }

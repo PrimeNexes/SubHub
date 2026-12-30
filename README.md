@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.sh |
 irm https://raw.githubusercontent.com/PrimeNexes/SubHub/main/install.ps1 | iex
 ```
 
-This puts `subhub` on your PATH and finds the AI accounts you're signed in to. **It connects no agent by itself.** It lists the ones it found, and you pick:
+This installs the `subhub` command and finds the AI accounts you're signed in to. If your terminal can't find `subhub` afterwards, run the line the installer prints at its end. **It connects no agent by itself.** It lists the ones it found, and you pick:
 
 ```sh
 subhub connect claude codex
@@ -221,7 +221,11 @@ Off means off: `subhub ask` refuses an off sub (even with `--force` or `--contin
 
 ## macOS app (optional)
 
-`SubHub.app` is a window onto the same engine. Its first page shows your agents, your accounts and the connections between them, with a switch for each. Every agent has a page with what it may do without asking and exactly which files SubHub wrote. Every account has a page with its limits, sign-in, order, model and what it's for. Activity shows each task with its progress or answer. Build it with Xcode, for macOS 14 or newer:
+`SubHub.app` is a window onto the same engine. Its first page shows your agents, your accounts and the connections between them, with a switch for each. Every agent has a page with what it may do without asking and exactly which files SubHub wrote. Every account has a page with its limits, sign-in, order, model and what it's for. Activity shows each task with its progress or answer.
+
+![The Connections page: five connected agents on the left, five accounts with their limits on the right](docs/mac-app.png)
+
+Download the `.dmg` from the [releases page](https://github.com/PrimeNexes/SubHub/releases). It needs macOS 14 or newer. The app isn't notarized by Apple, so the first time macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway. Or build it with Xcode:
 
 ```sh
 xcodebuild -project SubHub.xcodeproj -scheme SubHub -configuration Release -derivedDataPath build clean build
