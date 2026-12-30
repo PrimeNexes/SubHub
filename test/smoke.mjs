@@ -173,9 +173,11 @@ else {
 }
 }
 `);
-const launcher = (name, pre = "") => WIN ? mk(path.join(BINDIR, name + ".cmd"), `@echo off\r\n${pre ? `set ${pre}\r\n` : ""}node "${STANDIN}" ${name} %*\r\n`)
+const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+const put = async (f, s) => { for (let n = 0; ; n++) try { return mk(f, s); } catch (e) { if (!WIN || n > 100 || !["EBUSY", "EPERM"].includes(e.code)) throw e; await pause(100); } };   // Windows keeps a .cmd locked while it runs
+const launcher = async (name, pre = "") => WIN ? put(path.join(BINDIR, name + ".cmd"), `@echo off\r\n${pre ? `set ${pre}\r\n` : ""}node "${STANDIN}" ${name} %*\r\n`)
   : (mk(path.join(BINDIR, name), `#!/bin/sh\n${pre ? `export ${pre}\n` : ""}exec node "${STANDIN}" ${name} "$@"\n`), fs.chmodSync(path.join(BINDIR, name), 0o755));
-for (const name of ["claude", "codex", "cursor-agent", "agy"]) launcher(name);
+for (const name of ["claude", "codex", "cursor-agent", "agy"]) await launcher(name);
 
 
 // ---------- stand-in Ollama server (Ollama's documented /api endpoints)
@@ -206,6 +208,14 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 // a variable that says who is calling, or where an agent keeps its files, must not reach it: it would leave the throwaway home
 const DROP = /^(CLAUDE|CODEX|SUBHUB|OLLAMA|ANTHROPIC|OPENAI|AGY_|XDG_|OPENCODE|KILO|COPILOT|GEMINI|ANTIGRAVITY|CURSOR|GROK|QWEN|KIRO|KIMI|CLINE|AI_AGENT$|AGENT$|PATH$)/i;
 const baseEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !DROP.test(k))), HOME: H, USERPROFILE: H, APPDATA: path.join(H, "AppData", "Roaming"), PATH: BINDIR + path.delimiter + process.env.PATH, OLLAMA_HOST: `127.0.0.1:${server.address().port}` };
+// SubHub reads the Antigravity quota and the model lists on the side, after its answer. This notes those processes, so a check that counts calls or edits SubHub's files can wait for them
+const SIDE = path.join(H, "side.log"), HOOK = path.join(H, "side.cjs");
+mk(HOOK, `const cp = require("node:child_process"), { spawn } = cp;
+cp.spawn = (...a) => { const c = spawn(...a); if (Array.isArray(a[1]) && /^_(quota|models)$/.test(a[1][1])) require("node:fs").appendFileSync(${JSON.stringify(SIDE)}, c.pid + "\\n"); return c; };
+require("node:module").syncBuiltinESMExports();`);
+baseEnv.NODE_OPTIONS = `--require "${HOOK.replace(/\\/g, "/")}"`;
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+const settled = async () => { for (let n = 0; n < 300 && fs.existsSync(SIDE) && fs.readFileSync(SIDE, "utf8").split("\n").some((p) => p && alive(+p)); n++) await pause(50); };
 const sh = (args, { env = {}, input, open = false, cwd = WORK, engine = ENGINE } = {}) => new Promise((resolve) => {
   const [prog, argv] = engine.endsWith(".sh") ? ["sh", [engine]] : engine.endsWith(".cmd") ? ["cmd.exe", ["/d", "/c", engine, ...args]] : [process.execPath, [engine, ...args]];
   const c = spawn(prog, argv, { env: { ...baseEnv, ...env }, cwd, windowsHide: true });
@@ -300,8 +310,6 @@ const JW = path.join(H, "jobwork"); fs.mkdirSync(JW);
 const JOBS = path.join(H, ".subhub", "jobs");
 const jobOf = (r) => (r.err + r.out).match(/job ([0-9a-f]{6})/)?.[1];
 const meta = (id) => { try { return JSON.parse(fs.readFileSync(path.join(JOBS, id, "job.json"), "utf8")); } catch { return {}; } };
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
-const pause = (ms) => new Promise((res) => setTimeout(res, ms));
 r = await sh(["ask", "--in", JW, claude2, "opus", "first task"]);
 let id = jobOf(r), m = meta(id); j = {}; try { j = JSON.parse(r.out.trim()); } catch {}
 ok(r.code === 0 && j.tool === "claude" && r.err.trim().split("\n").length === 1 && !/Bash|started/.test(r.out), "foreground ask prints only the answer (one stderr line)", JSON.stringify(r));
@@ -376,11 +384,11 @@ const dead = spawnSync(process.execPath, ["-e", ""]).pid;
 mk(path.join(JOBS, "dead01", "job.json"), JSON.stringify({ id: "dead01", sub: "gemini-1", provider: "gemini", model: "default", folder: JW, started: Date.now() - 5000, state: "running", pid: dead, timeout: 1800, idle: 900, session: "s" }));
 r = await sh(["job", "dead01"]); ok(/interrupted/.test(r.out) && meta("dead01").state === "interrupted", "a dead runner shows as interrupted", r.out);
 // plain-mode fallback: a CLI without a stream mode, and a stream that can't be parsed
-launcher("agy", "STANDIN_OLD=1");
+await launcher("agy", "STANDIN_OLD=1");
 r = await sh(["ask", "--in", JW, "gemini-1", "default", "x\nold cli"]); id = jobOf(r);
 ok(r.code === 0 && r.out.includes("gemini ran") && meta(id).stream === false, "no stream mode: falls back to plain output", r.out + r.err);
 r = await sh(["ask", "--continue", id, "more"]); ok(r.code === 11 && /can't be continued/.test(r.err), "continue with no session id fails clearly (exit 11)", `${r.code} ${r.err}`);
-launcher("agy");
+await launcher("agy");
 r = await sh(["ask", "--in", JW, "gemini-1", "default", "x\nNOSTREAM"]); ok(r.code === 0 && r.out.includes("gemini ran"), "unparsable stream: the output is read as plain text", r.out + r.err);
 r = await sh(["ask", "--continue", "nope99", "x"]); ok(r.code === 2, "continue of an unknown job (exit 2)");
 // old jobs go
@@ -397,10 +405,11 @@ const MODEF = { claude2: path.join(H, ".claude-acct2", "standin-mode"), team: pa
   ok(spans.length > 2 && Math.max(...spans.map((s) => s[0])) < Math.min(...spans.map((s) => s[1])) && JSON.parse(r.out).subs.map((s) => s.name).join() === names, "a look at the accounts asks them all at once, and their names stay", JSON.stringify([spans, names, r.out.slice(0, 200)])); }
 const setMode = (tool, m) => { const f = MODEF[tool] || path.join(SI, tool); if (m) mk(f, m); else fs.rmSync(f, { force: true }); };
 const calls = () => (rdf(CALLS) || "").split("\n").filter(Boolean);
+const mark = async () => { await settled(); return calls().length; };
 const regH = () => Object.fromEntries(JSON.parse(rdf(REGF)).subs.map((s) => [s.name, s]));
 const teamSub = Object.values(subs).find((s) => /Acme/.test(s.label)).name;
 setMode("claude2", "limit"); setMode("codex", "credits"); setMode("cursor-agent", "noauth"); setMode("agy", "garbage");
-let c0 = calls().length, ch0 = chats.length, t2 = Date.now();
+let c0 = await mark(), ch0 = chats.length, t2 = Date.now();
 r = await sh(["check", "--json"], { env: { CLAUDECODE: "1" } });
 const tCheck = Date.now() - t2; let ck = {}; try { ck = JSON.parse(r.out); } catch {}
 const row = Object.fromEntries((ck.subs || []).map((x) => [x.name, x])), newCalls = calls().slice(c0);
@@ -417,12 +426,12 @@ let hsr = regH();
 ok(hsr[claude2].health?.state === "limit" && hsr[claude2].health.via === "check" && hsr["codex-1"].health?.state === "nocredits" && hsr["cursor-1"].health?.state === "noauth" && hsr["gemini-1"].health?.state === "failing" && hsr[teamSub].health?.state === "working" && hsr[claude2].health.checked > t2, "check: health stored with each sub in the registry", JSON.stringify(Object.values(hsr).map((s) => [s.name, s.health])));
 ok(!fs.readdirSync(JOBS).some((d) => meta(d).probe) && !(await sh(["jobs", "--json"])).out.includes('"probe"'), "check: test prompts leave no jobs behind");
 r = await sh(["check", "gemini-1"]); ok(/^Sub\s+Account\s+Result\s+Resets\s+Reason/.test(r.out) && /gemini-1 .* failing .*core dumped/.test(r.out) && !/claude-1/.test(r.out), "check <sub>: a short table for the named sub only", r.out + r.err);
-setMode("codex", "limit"); c0 = calls().length;
+setMode("codex", "limit"); c0 = await mark();
 r = await sh(["check", "codex-1", "--json"]); let cx = {}; try { cx = JSON.parse(r.out).subs[0]; } catch {}
 ok(cx.result === "limit" && cx.how === "free check" && Math.abs(cx.resets - (Date.now() + 7200000)) < 120000 && calls().slice(c0).join() === "codex app-server", "check: Codex rate limits from app-server, no prompt sent (limit, reset time)", JSON.stringify([cx, calls().slice(c0)]));
 setMode("codex", "credits"); await sh(["check", "codex-1"]);
 // list and status only read the stored health
-c0 = calls().length;
+c0 = await mark();
 r = await sh(["list"]);
 ok(!r.out.includes(`| ${claude2} |`) && new RegExp(`${claude2} \\(at its usage limit until (\\w+ \\d+ )?\\d\\d:\\d\\d`).test(r.out) && /cursor-1 \(not authorised for headless runs: .*Authentication required/.test(r.out) && /gemini-1 \(failing/.test(r.out) && /codex-1 \(out of credits/.test(r.out) && r.out.includes(`| ${teamSub} |`) && r.out.includes("| ollama-1 |"), "list: non-working subs go under Not ready with the reason and reset time", r.out.split("## Models")[0] + r.out.split("Not ready")[1]);
 r = await sh(["status"]); ok(new RegExp(`${claude2} .*at its usage limit until`).test(r.out) && /cursor-1 .*not authorised/.test(r.out), "status shows health per sub", r.out);
@@ -438,7 +447,7 @@ ok(r.code === 1 && calls().length === c0 + 1 && regH()[claude2].health.via === "
 ok(/is at its usage limit until .*: use another sub \(subhub ask auto …\)\. Later it can go on: subhub ask --continue/.test(r.err) && !/Continue it:/.test(r.err), "a job that ran into a limit says to use another sub, not to continue at once", r.err);
 // a passed reset time: ready again without a probe
 let regj = JSON.parse(rdf(REGF)); regj.subs.find((s) => s.name === claude2).health.resets = Date.now() - 60000; fs.writeFileSync(REGF, JSON.stringify(regj));
-c0 = calls().length; r = await sh(["list"]);
+c0 = await mark(); r = await sh(["list"]);
 ok(r.out.includes(`| ${claude2} |`) && !new RegExp(`${claude2} \\(`).test(r.out.split("## Usage and plan")[0]) && calls().length === c0, "a limit whose reset time has passed is ready again, without a probe", r.out.split("## Models")[0]);
 r = await sh(["status", "--json"]); ok(JSON.parse(r.out).subs.find((s) => s.name === claude2).health.state === "unknown", "status: after the reset time the sub's health is unknown");
 // passive learning from real asks
@@ -448,7 +457,7 @@ setMode("agy", "limit"); t2 = Date.now(); r = await sh(["ask", "gemini-1", "defa
 ok(r.code === 1 && gh.state === "limit" && gh.via === "ask" && Math.abs(gh.resets - (t2 + 9000000)) < 120000 && /exhausted your capacity/.test(gh.reason), "passive: a usage-limit failure marks it so, with the reset time", JSON.stringify(gh));
 setMode("cursor-agent", ""); r = await sh(["ask", "cursor-1", "auto", "hi"]); ok(r.code === 0 && regH()["cursor-1"].health?.state === "working", "passive: a sub that was not authorised and now answers is working again");
 setMode("cursor-agent", "role"); r = await sh(["ask", "cursor-1", "auto", "hi"]); ok(r.code !== 0 && regH()["cursor-1"].health?.state === "noauth", "passive: a Cursor team seat without agent access is 'noauth', not 'failing'", JSON.stringify(regH()["cursor-1"].health)); setMode("cursor-agent", "");
-for (const t of ["claude2", "codex", "agy"]) setMode(t, "");
+await settled(); for (const t of ["claude2", "codex", "agy"]) setMode(t, "");
 regj = JSON.parse(rdf(REGF)); for (const s of regj.subs) delete s.health; fs.writeFileSync(REGF, JSON.stringify(regj));
 
 // 5c. ask auto: the first ready sub in the user's order, never the caller's own account. Every job records which agent asked
@@ -473,7 +482,7 @@ await order("gemini-1", "codex-1", "cursor-1"); { const many = await Promise.all
   ok(many.every((q) => q.code === 0) && most <= 2, "ask auto: five at once go to different subs", JSON.stringify([at, many.map((q) => q.err).join("").slice(-300)])); }
 // a failure is judged by what the CLI reports, not by the words in the task
 r = await sh(["ask", teamSub, "default", "OVERLOADED"]); { const h = regH()[teamSub].health || {}; ok(r.code === 1 && h.state === "failing" && /529/.test(h.reason), "a sub that wrote about billing and then failed isn't out of credits", JSON.stringify(h)); setReg((s) => { delete s[teamSub].health; }); }
-const use = (used, h) => ({ windows: { "5h": { label: "5h", group: "", used, resets: Date.now() + h * 3600000 } }, seen: Date.now() }); await order(); fs.writeFileSync(path.join(H, ".subhub", "usage.json"), JSON.stringify({ "gemini-1": use(80, 4), "codex-1": use(10, 4), [claude2]: use(40, 4) }));
+const use = (used, h) => ({ windows: { "5h": { label: "5h", group: "", used, resets: Date.now() + h * 3600000 } }, seen: Date.now() }); await order(); await settled(); fs.writeFileSync(path.join(H, ".subhub", "usage.json"), JSON.stringify({ "gemini-1": use(80, 4), "codex-1": use(10, 4), [claude2]: use(40, 4) }));
 r = await auto({}, ["--bg"]); ok(r.code === 0 && r.job.sub === "codex-1" && /started job \w+ \(codex-1/.test(r.out), "ask auto without an order: the most free usage first, and --bg names the sub", r.out + r.err); await sh(["job", "wait", r.job.id, "30"]);
 { const c0 = rd(CFGF), off = (keep) => fs.writeFileSync(CFGF, JSON.stringify({ subs: Object.fromEntries(Object.keys(regH()).filter((n) => n !== keep).map((n) => [n, { on: false }])), order: [] })), n0 = fs.readdirSync(JOBS).length;
   off(); r = await auto(); ok(r.code === 7 && /no sub is ready: .*gemini-1 \(turned off\)/.test(r.err) && !r.out && fs.readdirSync(JOBS).length === n0, "ask auto: no sub is ready (exit 7), with the reason for each", `${r.code} ${r.err}`);
@@ -546,13 +555,13 @@ r = await sh(["ask", claude2, "default", "usage run"]);
 let u2 = usage()[claude2];
 ok(r.code === 0 && u2?.windows?.["5h"]?.used === 26 && u2.windows["7d"]?.used === 5 && u2.windows["5h"].resets > Date.now() + 3600000, "Claude: a run records its 5h and 7d windows and reset times from rate_limit_event", JSON.stringify(u2));
 ok(u2?.perJob === 6, "Claude: learns how much of the 5h window one job uses", JSON.stringify(u2));
-r = await sh(["ask", "gemini-1", "default", "usage run"]); let ug; for (let i = 0; i < 150 && !(ug = usage()["gemini-1"])?.windows?.["gemini-5h"]; i++) await new Promise((r) => setTimeout(r, 100));   // read on the side, after the answer
+r = await sh(["ask", "gemini-1", "default", "usage run"]); await settled(); const ug = usage()["gemini-1"];
 ok(ug?.windows?.["gemini-5h"]?.used === 40 && ug.windows["3p-weekly"]?.group === "Claude/GPT" && !ug.windows["3p-5h"], "Antigravity: /quota after a run records windows per model group, skipping disabled ones", JSON.stringify(ug));
 ok(regH()["gemini-1"].health?.state !== "limit", "a used-up limit of another model group doesn't mark the sub at its limit", JSON.stringify(regH()["gemini-1"].health));
 r = await sh(["usage", "--json"]); let uj = {}; try { uj = JSON.parse(r.out); } catch {}
 const urow = (n) => (uj.subs || []).find((x) => x.name === n) || {};
 ok(urow(claude2).left === 74 && urow(claude2).freeSlots === 6 && urow("gemini-1").left === 60, "usage --json: headroom and free parallel slots per sub", r.out);
-c0 = calls().length; r = await sh(["list"]);
+c0 = await mark(); r = await sh(["list"]);
 ok(/## Usage and plan/.test(r.out) && new RegExp(`\\*\\*${claude2}\\*\\*: 5h 26% used, resets .* \\(in (1h 5\\dm|2h 0m)\\)`).test(r.out) && /free slots/.test(r.out) && /Headroom that expires soon.*: .*gemini-1/.test(r.out) && calls().length === c0, "list: usage and plan section, soon-expiring headroom first, no CLI started", r.out.split("## Usage and plan")[1]);
 ok(r.out.indexOf(`| ${claude2} |`) > r.out.indexOf("| gemini-1 |"), "list: subs whose headroom expires soonest come first", r.out.split("## Models")[0]);
 fs.writeFileSync(MODEF.claude2, "limitquiet"); r = await sh(["check", claude2, "--json"]); let lq = {}; try { lq = JSON.parse(r.out).subs[0]; } catch {}
@@ -597,7 +606,7 @@ ok(/gemini +3 models; new: gemini-4-pro/.test(r.out), "update re-reads model lis
 ok(["claude", "codex", "gemini", "cursor"].every((p) => !fs.existsSync(path.join(H, ".subhub", "cache", `help-${p}.json`))), "update drops each updated CLI's cached --help flags");
 r = await sh(["models", "gemini-1"]); ok(r.out.includes("gemini-4-pro"), "the new model is offered right away");
 r = await sh(["models", claude2]); ok(/`opus`: .*\(last ran as m\)/.test(r.out), "Claude models show what each alias last ran as", r.out);
-c0 = calls().length; await sh(["list"]); await sh(["status"]); ok(!calls().slice(c0).some((c) => / update$/.test(c)), "list and status never update anything");
+c0 = await mark(); await sh(["list"]); await sh(["status"]); ok(!calls().slice(c0).some((c) => / update$/.test(c)), "list and status never update anything");
 
 // 6d. a second Antigravity account in its own folder, with file-based sign-in
 const G2 = path.join(H, ".subhub", "accounts", "gemini-2"), G3 = path.join(H, ".subhub", "accounts", "gemini-3");
@@ -675,7 +684,7 @@ ok(r.code === 0 && rd(path.join(CX2, "auth.json")) === c2auth && c3 && !sameDir(
 for (const x of Object.values(cs)) if (x.name !== "codex-1") await sh(["remove", x.name]);
 
 // asking for help does nothing else, and a mistyped command fails
-c0 = calls().length; const files0 = JSON.stringify([rd(REGF), rd(FILE.claude)]);
+c0 = await mark(); const files0 = JSON.stringify([rd(REGF), rd(FILE.claude)]);
 for (const [args, own, other] of [[["update", "--help"], /subhub update \[/, /subhub ask/], [["uninstall", "-h"], /subhub uninstall/, /subhub ask/], [["check", "--help"], /subhub check/, /subhub ask/], [["ask", "--help"], /subhub ask \[--bg\]/, /subhub update/]]) { r = await sh(args); ok(r.code === 0 && own.test(r.out) && !other.test(r.out), `${args.join(" ")} shows that command's help`, r.out + r.err); }
 ok(calls().length === c0 && JSON.stringify([rd(REGF), rd(FILE.claude)]) === files0, "--help runs no command and changes no file", JSON.stringify(calls().slice(c0)));
 r = await sh(["statsu"]); ok(r.code === 2 && /unknown command 'statsu'/.test(r.err) && !r.out, "a mistyped command fails", `${r.code} ${r.out}${r.err}`);
@@ -693,11 +702,11 @@ ok(!/\x1b/.test((await sh(["status"])).out + (await sh(["usage"])).out + (await 
 
 // 7. install, updates and uninstall
 await sh(["disconnect", "all"]); const runs = (from) => calls().slice(from).filter((c) => / run\b/.test(c)), on = async () => Object.values(await agents()).filter((a) => a.connected).map((a) => a.id).join();
-c0 = calls().length; r = await sh(["install", "--no-rules", "--no-check"]);
+c0 = await mark(); r = await sh(["install", "--no-rules", "--no-check"]);
 ok(r.code === 0 && fs.existsSync(path.join(H, ".subhub", "bin", "subhub.mjs")) && fs.existsSync(path.join(H, ".subhub", "bin", WIN ? "subhub.cmd" : "subhub")), "install puts the engine and launcher in ~/.subhub/bin", r.out + r.err);
 ok(await on() === "" && /Found, not connected: Claude Code, Codex, Cursor, Antigravity, OpenCode/.test(r.out) && /subhub connect claude codex cursor gemini opencode/.test(r.out) && !fs.existsSync(FILE.claude), "install connects nothing by itself: it lists the agents it found, and how to connect them", r.out);
 ok(!runs(c0).length && /`subhub check` tests which subs work/.test(r.out) && rd(CMD) === CMD0 && rd(AMD) === AMD0 && !fs.existsSync(GMD), "install sends no test prompt and writes no rule", JSON.stringify(calls().slice(c0)));
-c0 = calls().length; r = await sh(["install", "--check"]); ok(/Testing your subs: .*tiny prompt/.test(r.out) && /^gemini-1 .* working/m.test(r.out) && runs(c0).length > 0, "install --check tests the subs, and says it sends a prompt", r.out);
+c0 = await mark(); r = await sh(["install", "--check"]); ok(/Testing your subs: .*tiny prompt/.test(r.out) && /^gemini-1 .* working/m.test(r.out) && runs(c0).length > 0, "install --check tests the subs, and says it sends a prompt", r.out);
 if (!WIN) { const l = spawnSync(path.join(H, ".local", "bin", "subhub"), ["version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "~/.local/bin/subhub runs", l.stderr); }
 else { const l = spawnSync("cmd.exe", ["/d", "/c", path.join(H, ".subhub", "bin", "subhub.cmd"), "version"], { env: baseEnv, encoding: "utf8" }); ok(/subhub \d/.test(l.stdout), "subhub.cmd runs", l.stderr);
   r = await sh(["job", "nope"], { engine: path.join(H, ".subhub", "bin", "subhub.cmd") }); ok(r.code === 2 && /no job 'nope'/.test(r.err), "subhub.cmd passes on the exit code", JSON.stringify(r));
