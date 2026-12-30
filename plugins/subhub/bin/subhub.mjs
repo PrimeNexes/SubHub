@@ -138,6 +138,33 @@ function run(cmd, args, { env, input, timeout = 30000, cwd } = {}) {
   const r = spawnSync(p.cmd, p.args, { ...p.opts, env: env || process.env, input, timeout, cwd, encoding: "utf8", windowsHide: true, maxBuffer: 64 << 20 }); if (isShim(cmd)) sweep(r, t0);
   return { code: r.status ?? -1, out: r.stdout || "", err: r.stderr || "" };
 }
+/** The same, but others can run meanwhile. It never rejects. */
+function start(cmd, args, { env, timeout = 30000, cwd } = {}) {
+  return new Promise((done) => {
+    const p = prep(cmd, args), said = { out: "", err: "" }; let c;
+    const end = (code) => { clearTimeout(t); done({ code, ...said }); }, stop = () => { killTree(c.pid); c.stdout.destroy(); c.stderr.destroy(); c.unref(); end(-1); }, t = setTimeout(stop, timeout);
+    try { c = spawn(p.cmd, p.args, { ...p.opts, env: env || process.env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }); } catch { return end(-1); }
+    for (const [k, s] of [["out", c.stdout], ["err", c.stderr]]) { s?.setEncoding("utf8"); s?.on("data", (d) => { said[k] += d; if (said[k].length > 64 << 20) stop(); }); }
+    c.on("error", () => end(-1)); c.on("close", (code) => end(code ?? -1));
+  });
+}
+/** Starts this file again on its own, for work nobody has to wait for. */
+const aside = (...args) => { try { spawn(process.execPath, [SELF, ...args], { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref(); } catch {} };
+/** Whether a saved model list is there. One older than 6 hours is read again on the side; its new time keeps others from doing the same, and a failed read from coming back at every look. */
+function listed(f, sub) {
+  let age; try { age = Date.now() - fs.statSync(f).mtimeMs; } catch { return false; }
+  if (age > 21600000 && sub) { try { fs.utimesSync(f, new Date(), new Date()); } catch {} aside("_models", sub); }
+  return true;
+}
+/** One subhub at a time, for the short moment f takes: read a file, change it, write it. A lock left behind by a crash counts for 5 seconds. Never inside itself. */
+function alone(f) {
+  const l = path.join(SH, "lock"), end = Date.now() + 6000; let mine = false;
+  while (!mine && Date.now() < end) try { fs.mkdirSync(l); mine = true; } catch (e) {
+    if (e.code !== "EEXIST" && !(WIN && e.code === "EPERM")) break;   // Windows says EPERM while the last one is being removed
+    try { if (Date.now() - fs.statSync(l).mtimeMs > 5000) fs.rmdirSync(l); } catch {} nap(10);
+  }
+  try { return f(); } finally { if (mine) try { fs.rmdirSync(l); } catch {} }
+}
 /** The environment for a provider's account folder (claude: CLAUDE_CONFIG_DIR, codex: CODEX_HOME). */
 function envFor(provider, dir, base = process.env) {
   const env = { ...base };
@@ -171,8 +198,8 @@ const LIMITS = {
 };
 
 // ---------------------------------------------------------------- who an account is
-function claudeWho(bin, dir) {
-  const r = run(bin, ["auth", "status"], { env: envFor("claude", dir) });
+async function claudeWho(bin, dir) {
+  const r = await start(bin, ["auth", "status"], { env: envFor("claude", dir) });
   let j; try { j = JSON.parse(r.out); } catch { return null; }
   if (!j.email) return null;
   const t = (j.subscriptionType || "").toLowerCase();
@@ -199,25 +226,24 @@ function sameAccount(sub, who) {
 // An unavailable legacy sign-in can't identify a new workspace just by its plan.
 const duplicateAccount = (s, w) => sameAccount(s, w) &&
   !(s.provider === "codex" && s.state !== "ok" && w.org.startsWith("account:") && s.org !== w.org);
-function cursorWho(bin) {
-  const out = run(bin, ["status"]).out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+async function cursorWho(bin) {
+  const out = (await start(bin, ["status"])).out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const e = out.match(/Logged in as\s+(\S+)/)?.[1]; if (!e) return null;
   const team = out.match(/^Team:\s*(.*?)\s*\(id/m)?.[1];
-  // the model list takes up to a minute: only when it's missing, a day old, or the Cursor sub is on and it's 6 hours old (subhub update always re-reads it)
+  // the model list takes up to a minute: waited for only when it's missing (subhub update always re-reads it)
   const name = loadReg().subs.find((x) => x.provider === "cursor")?.name, f = path.join(CACHE, "cursor-models.txt");
-  let age = Infinity; try { age = Date.now() - fs.statSync(f).mtimeMs; } catch {}
-  if (age > 86400000 || (age > 21600000 && (!name || isOn(name)))) listCursorModels(bin);
+  if (!listed(f, name && isOn(name) ? name : "")) await listCursorModels(bin);
   return { email: e.toLowerCase(), org: team || "personal", label: "Cursor" + (team ? ` · ${team}` : "") };
 }
-function listCursorModels(bin) {
-  const r = run(bin, ["--list-models"], { timeout: 60000 }), models = r.out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\u200b/g, "");
+async function listCursorModels(bin) {
+  const r = await start(bin, ["--list-models"], { timeout: 60000 }), models = r.out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\u200b/g, "");
   if (r.code === 0 && / - /.test(models)) fs.writeFileSync(path.join(CACHE, "cursor-models.txt"), models);
 }
 /** agy's own flag for an account folder (`agy models` doesn't take it: models come from ACP there). */
 const agyDir = (dir) => (dir ? ["--gemini_dir", dir] : []);
 const geminiModelsFile = (dir) => path.join(CACHE, dir ? `gemini-models-${path.basename(dir)}.txt` : "gemini-models.txt");
 /** A folder account's models, from `agy acp` (session/new returns them; no prompt is sent). "id\tname" lines like `agy models`. */
-function agyAcpModels(bin, dir) {
+async function agyAcpModels(bin, dir) {
   const p = prep(bin, ["acp", ...agyDir(dir).map((x) => x.replace("_", "-")), "--app-data-dir", "antigravity-cli"]);
   const js = `const {spawn,spawnSync}=require("child_process");const [cmd,args,opts]=JSON.parse(process.argv[1]);const c=spawn(cmd,args,opts);let b="",i=0;const P={};
 const end=(x)=>{if(process.platform==="win32")spawnSync("taskkill",["/pid",String(c.pid),"/T","/F"],{windowsHide:true});else c.kill();process.exit(x)};
@@ -229,7 +255,7 @@ if(s.error){console.log("ERROR "+(s.error.message||""));end(1)}console.log("SID 
 await Promise.race([q("session/close",{sessionId:s.result.sessionId}),new Promise(r=>setTimeout(r,3000))]);end(0)})();`;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subhub-acp-"));
   try {
-    const r = run(process.execPath, ["-e", js, JSON.stringify([p.cmd, p.args, { ...p.opts, stdio: ["pipe", "pipe", "ignore"], cwd: dir, windowsHide: true }])], { env: envFor("gemini", dir), timeout: 60000, cwd: tmp });
+    const r = await start(process.execPath, ["-e", js, JSON.stringify([p.cmd, p.args, { ...p.opts, stdio: ["pipe", "pipe", "ignore"], cwd: dir, windowsHide: true }])], { env: envFor("gemini", dir), timeout: 60000, cwd: tmp });
     const sid = (r.out.match(/^SID ([\w-]+)$/m) || [])[1];   // the empty session SubHub opened to read the list: remove its record
     if (sid) for (const f of ls(path.join(dir, "antigravity-cli", "conversations"))) if (f.startsWith(sid + ".db")) rmDir(path.join(dir, "antigravity-cli", "conversations", f));
     return { ...r, out: r.out.replace(/^SID .*\n?/m, "") };
@@ -237,13 +263,12 @@ await Promise.race([q("session/close",{sessionId:s.result.sessionId}),new Promis
 }
 /** A folder account is signed in when agy saved a sign-in file there (how its runs sign in, too). */
 const agySignedIn = (dir) => ls(path.join(dir, "antigravity-cli")).some((f) => /token|oauth|cred/i.test(f) && !isDir(path.join(dir, "antigravity-cli", f)));
-function geminiWho(bin, dir = "", models = false) {
-  if (dir) {   // signed in = its sign-in file; the model list (ACP) is read only when missing, 6 hours old, or asked for
+async function geminiWho(bin, dir = "", models = false) {
+  if (dir) {   // signed in = its sign-in file; the model list (ACP) is waited for only when it's missing or asked for
     if (!agySignedIn(dir)) return null;
-    let age = Infinity; try { age = Date.now() - fs.statSync(geminiModelsFile(dir)).mtimeMs; } catch {}
-    if (models || age > 21600000) { const r = agyAcpModels(bin, dir); if (r.code === 0 && r.out.includes("\t")) fs.writeFileSync(geminiModelsFile(dir), r.out); }
+    if (models || !listed(geminiModelsFile(dir), loadReg().subs.find((x) => x.provider === "gemini" && x.dir === dir)?.name)) { const r = await agyAcpModels(bin, dir); if (r.code === 0 && r.out.includes("\t")) fs.writeFileSync(geminiModelsFile(dir), r.out); }
   } else {
-    const r = run(bin, ["models"], { timeout: 60000 });
+    const r = await start(bin, ["models"], { timeout: 60000 });
     if (r.code !== 0 || !r.out.includes("\t")) return null;
     fs.writeFileSync(geminiModelsFile(dir), r.out);
   }
@@ -330,13 +355,15 @@ async function refresh() {
       reg.subs.push({ name: useFolder ? folder : nextName(reg, p), provider: p, dir, email: w.email, org: w.org, label: w.label, state: "ok" });
     }
   };
-  let b;
-  if ((b = binFor("claude"))) { track("claude", "", claudeWho(b, "")); for (const d of claudeDirs()) track("claude", d, claudeWho(b, d)); }
-  if (binFor("codex")) for (const d of codexDirs()) track("codex", d, codexWho(d || defaultCodex));
-  if ((b = binFor("cursor"))) track("cursor", "", cursorWho(b));
-  if ((b = binFor("gemini"))) { track("gemini", "", geminiWho(b)); for (const d of geminiDirs()) track("gemini", d, geminiWho(b, d)); }
-  if (binFor("ollama") || process.env.OLLAMA_HOST || reg.subs.some((s) => s.provider === "ollama")) {
-    const models = await ollamaModels();
+  // A CLI takes a second or more to say who is signed in, so all are asked at once. Their answers are used in this order, which decides the names.
+  const asked = [], ask = (p, dirs, who) => { const b = binFor(p); if (b) for (const d of dirs()) asked.push((async () => [p, d, await who(b, d)])()); };
+  ask("claude", () => ["", ...claudeDirs()], claudeWho);
+  ask("codex", codexDirs, (_, d) => codexWho(d || defaultCodex));
+  ask("cursor", () => [""], cursorWho);
+  ask("gemini", () => ["", ...geminiDirs()], geminiWho);
+  const local = binFor("ollama") || process.env.OLLAMA_HOST || reg.subs.some((s) => s.provider === "ollama"), [models, ...who] = await Promise.all([local ? ollamaModels() : null, ...asked]);
+  for (const w of who) track(...w);
+  if (local) {
     let o = reg.subs.find((s) => s.provider === "ollama");
     if (models) {
       writeJSON(path.join(CACHE, "ollama-models.json"), models);
@@ -371,6 +398,12 @@ const ranked = (reg) => [...new Set([...(cfg().order || []), ...reg.subs.map((s)
 // ---------------------------------------------------------------- health: which signed-in subs can actually do work
 // Learned from every real ask (free), and refreshed only by `subhub check`, `subhub list --refresh` and `subhub install --check`,
 // which run free CLI checks first and one tiny test prompt only where those can't prove the sub works.
+// Colours and bars are for a person at a terminal. Agents, files and pipes get plain text.
+let inkOn; const ink = () => (inkOn ??= !!process.stdout.isTTY && !process.env.NO_COLOR && process.env.TERM !== "dumb" && !callerHarness());
+const paint = (code, s) => (ink() && s ? `\x1b[${code}m${s}\x1b[0m` : s), BOLD = 1, DIM = 2, RED = 31, GREEN = 32, YELLOW = 33;
+const heat = (used) => (used >= 85 ? RED : used >= 60 ? YELLOW : GREEN);
+const bar = (used) => { const n = used > 0 ? Math.max(1, Math.round(used / 10)) : 0; return paint(heat(used), "█".repeat(n)) + paint(DIM, "░".repeat(10 - n)); };
+const HEALTH_INK = { working: GREEN, limit: YELLOW, nocredits: YELLOW, noauth: RED, failing: RED, signedout: RED, changed: RED, off: DIM, you: DIM, stopped: DIM };
 const HEALTH_WORDS = { working: "working", limit: "at its usage limit", nocredits: "out of credits or no plan", noauth: "not authorised for headless runs", failing: "failing", unknown: "unknown" };
 const RETRY = { limit: 3600000, failing: 1800000 };   // a limit with no reset time, or an unrecognised failure, counts as unknown again after this
 /** A sub's health now: a limit (or used-up credits) whose reset time has passed, or an old failure, is unknown again, so it gets tried. */
@@ -388,8 +421,7 @@ const healthLine = (h) => `${HEALTH_WORDS[h.state]}${h.resets && h.state !== "un
 const mkHealth = (h, via) => ({ state: h.state, reason: clip(h.reason || "", 200), checked: Date.now(), resets: h.resets || null, via });
 function setHealth(name, h, via) {
   if (h.state === "unknown") return;
-  const reg = loadReg(), s = reg.subs.find((x) => x.name === name); if (!s) return;
-  s.health = mkHealth(h, via); saveReg(reg);
+  alone(() => { const reg = loadReg(), s = reg.subs.find((x) => x.name === name); if (s) { s.health = mkHealth(h, via); saveReg(reg); } });
 }
 
 // Each CLI's own wording for "can't work right now", as [state, pattern]; the first match wins, provider rows before the common ones.
@@ -468,13 +500,14 @@ function classify(p, { code, answer = "", text = "" }, probe = false) {
 /** What a finished job said, for classify(). */
 function outcome(j) {
   const err = jtext(j.id, "stderr.log").trim().slice(-3000);
-  const prog = jtext(j.id, "progress.log").split("\n").filter((l) => /error|retry|limit|quota|couldn't start/i.test(l)).slice(-5).join("\n");
+  // only what the CLI itself reports: the sub's own sentences and its tools' errors can hold words like "billing" or "401" too
+  const prog = jtext(j.id, "progress.log").split("\n").filter((l) => /^\S+ (error: |API retry |couldn't start )/.test(l)).slice(-5).join("\n");
   return { code: j.code, answer: jtext(j.id, "answer.txt"), text: `${prog}\n${err}` };
 }
 /** Passive learning after every real ask: a normal answer marks the sub working, a limit/credits/auth failure marks it so. */
-function learn(j) {
+function learn(j, own) {   // own: the CLI's own last word, where that is known apart from what the sub said
   if (!j || j.probe || [12, 13, 124].includes(j.code)) return;   // stalled, stopped, out of time: says nothing about the account
-  try { setHealth(j.sub, classify(j.provider, outcome(j)), "ask"); } catch {}
+  try { setHealth(j.sub, classify(j.provider, { ...outcome(j), ...(own === undefined ? {} : { answer: own }) }), "ask"); } catch {}
 }
 
 // ---------------------------------------------------------------- usage: how much of each limit window is used, and when it resets
@@ -490,16 +523,18 @@ const loadUsage = (fresh) => { if (fresh || !usageCache) usageCache = readJSON(U
 function noteUsage(name, wins, via, extra = {}) {
   wins = (wins || []).filter((w) => w && w.id && Number.isFinite(w.used));
   if (!name || (!wins.length && !Object.keys(extra).length)) return false;
-  const all = loadUsage(true), u = all[name] ||= { windows: {} }, now = Date.now();
-  let changed = false;
-  for (const w of wins) {
-    const old = u.windows[w.id], nw = { label: w.label || w.id, group: w.group || "", used: Math.max(0, Math.round(w.used * 10) / 10), resets: w.resets || null, seen: now };
-    if (!old || old.used !== nw.used || old.resets !== nw.resets) changed = true;
-    u.windows[w.id] = nw;
-  }
-  for (const [k, v] of Object.entries(extra)) if (u[k] !== v) { u[k] = v; changed = true; }
-  if (!changed && u.seen && now - u.seen < 60000) return false;   // nothing new: write at most once a minute
-  Object.assign(u, { seen: now, via }); writeJSON(USAGE, all); return changed;
+  return alone(() => {
+    const all = loadUsage(true), u = all[name] ||= { windows: {} }, now = Date.now();
+    let changed = false;
+    for (const w of wins) {
+      const old = u.windows[w.id], nw = { label: w.label || w.id, group: w.group || "", used: Math.max(0, Math.round(w.used * 10) / 10), resets: w.resets || null, seen: now };
+      if (!old || old.used !== nw.used || old.resets !== nw.resets) changed = true;
+      u.windows[w.id] = nw;
+    }
+    for (const [k, v] of Object.entries(extra)) if (u[k] !== v) { u[k] = v; changed = true; }
+    if (!changed && u.seen && now - u.seen < 60000) return false;   // nothing new: write at most once a minute
+    Object.assign(u, { seen: now, via }); writeJSON(USAGE, all); return changed;
+  });
 }
 const winLabel = (mins) => !mins ? "window" : mins >= 10080 ? "7d" : mins % 60 ? `${mins}m` : `${mins / 60}h`;
 /** Claude stream-json rate_limit_info → windows. unifiedWindows: five_hour, seven_day, and per-model weekly ones. */
@@ -573,7 +608,7 @@ async function readUsage(reg, names = []) {
 async function refreshStaleUsage(reg, maxAge = 600000) {
   const now = Date.now(), all = loadUsage(true);
   const names = reg.subs.filter((s) => ["codex", "gemini"].includes(s.provider) && s.state === "ok" && isOn(s.name) && !(all[s.name]?.seen > now - maxAge)).map((s) => s.name);
-  if (names.length) await Promise.race([readUsage(reg, names), sleep(35000)]);
+  if (names.length) await readUsage(reg, names);
   loadUsage(true);
 }
 async function cmdUsage(args) {
@@ -583,7 +618,10 @@ async function cmdUsage(args) {
   const rows = reg.subs.map((s) => { const u = usageOf(s.name, now); return { name: s.name, provider: s.provider, account: s.email, on: isOn(s.name), you: s === host, running: run[s.name] || 0,
     windows: u?.wins || [], left: u?.left ?? null, seen: u?.seen || null, via: u?.via || null, perJob: u?.perJob || null, freeSlots: s === host ? null : slots(u, run[s.name] || 0), expiring: expiring(u, now) }; });
   if (args.includes("--json")) { console.log(JSON.stringify({ version: VERSION, now, host: host?.name || null, advice: hostAdvice(host, now), subs: rows })); return; }
-  for (const r of rows) console.log(`${r.name.padEnd(10)} ${(r.you ? "(you) " : r.on ? "" : "(off) ").padEnd(7)}${r.provider === "cursor" ? "Cursor doesn't report usage" : r.provider === "ollama" ? "Ollama doesn't report usage" : usageText(usageOf(r.name, now), now)}${r.seen ? `  [${r.via}, ${ago(now - r.seen)} ago]` : ""}`);
+  for (const r of rows) if (ink() && r.windows.length) {
+    console.log(`${paint(BOLD, r.name.padEnd(10))} ${paint(DIM, [r.account, r.you && "you", !r.on && "off", r.seen && `${r.via}, ${ago(now - r.seen)} ago`].filter(Boolean).join(" · "))}`);
+    for (const l of usageBars(usageOf(r.name, now), now)) console.log(`  ${l}`);
+  } else console.log(`${paint(BOLD, r.name.padEnd(10))} ${(r.you ? "(you) " : r.on ? "" : "(off) ").padEnd(7)}${r.provider === "cursor" ? "Cursor doesn't report usage" : r.provider === "ollama" ? "Ollama doesn't report usage" : usageText(usageOf(r.name, now), now)}${r.seen ? `  [${r.via}, ${ago(now - r.seen)} ago]` : ""}`);
   const a = hostAdvice(host, now); if (a.text) console.log("\n" + a.text);
 }
 /** A sub's usage now: windows with passed reset times count as unused; `left` is the headroom of its main windows. */
@@ -599,6 +637,8 @@ function usageOf(name, now = Date.now()) {
   return { wins, left: Math.max(0, 100 - bind.used), bind, five: main.find((w) => w.id === "5h") || null, seen: u.seen, via: u.via, perJob: u.perJob || null };
 }
 const inTime = (ms, now = Date.now()) => { const d = Math.max(0, ms - now); return d >= 172800000 ? `${Math.floor(d / 86400000)}d ${Math.floor(d / 3600000) % 24}h` : ago(d).replace(/ \d+s$/, "").replace(/^(\d+)m \d+s$/, "$1m"); };
+/** One line per limit, with a bar: how a person at a terminal sees it. */
+const usageBars = (u, now = Date.now()) => u.wins.map((w) => `${w.label.padEnd(Math.max(...u.wins.map((x) => x.label.length)))}  ${bar(w.used)} ${`${Math.round(w.used)}%`.padStart(4)}${paint(DIM, w.resets ? `  resets ${when(w.resets)} (in ${inTime(w.resets, now)})` : w.wasReset ? "  reset since" : "")}`);
 const usageText = (u, now = Date.now()) => !u ? "not known yet" : u.wins.map((w) => `${w.label} ${Math.round(w.used)}% used${w.resets ? `, resets ${when(w.resets)} (in ${inTime(w.resets, now)})` : w.wasReset ? " (reset since)" : ""}`).join(" · ");
 /** Running jobs per sub. */
 function runningJobs() { const n = {}; for (const id of ls(JOBS)) { const j = jload(id); if (j && j.state === "running" && !j.probe) n[j.sub] = (n[j.sub] || 0) + 1; } return n; }
@@ -791,25 +831,26 @@ async function freeCheck(s) {
   }
   const bin = binFor(s.provider); if (!bin) return { state: "failing", reason: `${BINARY[s.provider]} isn't installed` };
   if (s.provider === "codex") {
-    const r = run(bin, ["login", "status"], { env: envFor("codex", s.dir), timeout: 30000 });
+    const r = await start(bin, ["login", "status"], { env: envFor("codex", s.dir) });
     if (r.code !== 0) return { state: "noauth", reason: `codex login status: ${clip((r.out + r.err).trim().split("\n").pop() || "not logged in", 100)}` };
     return codexLimits(bin, s.dir);
   }
   return null;
 }
 /** The cheapest, fastest model a sub offers, for the test prompt. */
-function probeModel(s) {
+async function probeModel(s) {
   const cache = (f) => { try { return fs.readFileSync(path.join(CACHE, f), "utf8"); } catch { return ""; } };
   if (s.provider === "claude") return "haiku";
   if (s.provider === "cursor") return "auto";
   if (s.provider === "gemini") { const ids = cache(path.basename(geminiModelsFile(s.dir))).split("\n").map((l) => l.split("\t")[0]).filter(Boolean); return ids.find((i) => /flash.*lite/.test(i)) || ids.find((i) => /flash.*low/.test(i)) || ids.find((i) => /flash/.test(i)) || "default"; }
-  if (s.provider === "codex") { let j; try { j = JSON.parse(run(binFor("codex"), ["debug", "models"], { env: envFor("codex", s.dir) }).out); } catch {} return (j?.models || []).filter((m) => m.visibility === "list").map((m) => m.slug).find((x) => /mini|nano|spark/.test(x)) || "default"; }
+  if (s.provider === "codex") return (await codexModels(s)).filter((m) => m.visibility === "list").map((m) => m.slug).find((x) => /mini|nano|spark/.test(x)) || "default";
   const ms = readJSON(path.join(CACHE, "ollama-models.json")) || []; return (ms.find((m) => !m.caps.includes("embedding") || m.caps.includes("completion")))?.name || "default";
 }
 /** Layer 2: one headless test prompt through the normal ask path (same account, env, pins and flags), in an empty temp folder. */
-function probe(s) {
+async function probe(s) {
+  const model = await probeModel(s);
   return new Promise((resolve) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subhub-probe-")), model = probeModel(s);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subhub-probe-"));
     const c = spawn(process.execPath, [SELF, "ask", "--force", "--in", dir, s.name, model, PROBE], { cwd: dir, env: { ...process.env, SUBHUB_PROBE: "1", SUBHUB_TIMEOUT: String(PROBE_SECS) }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
     c.on("close", (code) => {
@@ -841,7 +882,6 @@ async function checkSubs(names = []) {
     const me = isCaller(s); if (me) return skip("you", `this is you (${me}), not checked`);
     let h = await freeCheck(s), how = "free check";
     if (h?.usage) noteUsage(s.name, h.usage, "rate limits");
-    if (s.provider === "gemini" && s.dir && binFor("gemini")) geminiWho(binFor("gemini"), s.dir, true);   // check re-reads its model list
     if (s.provider === "gemini") { const w = await agyQuota(s); if (w) { noteUsage(s.name, w, "quota"); const lim = w.find((x) => !x.group && x.used >= 99.5); if (lim) h = { state: "limit", reason: `Antigravity ${lim.label} limit used up (/quota)`, resets: lim.resets }; } }
     if (!h) { h = await probe(s); how = `test prompt, model ${h.model}`; }
     return Object.assign(row, { result: h.state, reason: h.reason, resets: h.resets || null, how, health: h.state === "unknown" ? null : h });
@@ -849,14 +889,16 @@ async function checkSubs(names = []) {
   const r2 = loadReg();
   for (const row of rows) { const s = r2.subs.find((x) => x.name === row.name); if (s && row.health) s.health = mkHealth(row.health, "check"); delete row.health; }
   saveReg(r2);
+  const lists = rows.filter((x) => ["gemini", "codex"].includes(x.provider) && x.how !== "not checked").map((x) => x.name); if (lists.length) aside("_models", ...lists);   // a check reads their model lists again
   return rows;
 }
 function printChecks(rows) {
   const word = (r) => HEALTH_WORDS[r.result] || { off: "off", signedout: "signed out", changed: "signed in as someone else", stopped: "not running", you: "this is you" }[r.result] || r.result;
-  console.log(`${"Sub".padEnd(10)} ${"Account".padEnd(26)} ${"Result".padEnd(32)} ${"Resets".padEnd(13)} Reason`);
-  for (const r of rows) console.log(`${r.name.padEnd(10)} ${clip(r.account, 26).padEnd(26)} ${word(r).padEnd(32)} ${(r.resets ? when(r.resets) : "").padEnd(13)} ${r.reason}${r.how !== "not checked" ? ` [${r.how}]` : ""}`);
+  console.log(paint(BOLD, `${"Sub".padEnd(10)} ${"Account".padEnd(26)} ${"Result".padEnd(32)} ${"Resets".padEnd(13)} Reason`));
+  for (const r of rows) console.log(`${r.name.padEnd(10)} ${clip(r.account, 26).padEnd(26)} ${paint(HEALTH_INK[r.result] || 0, word(r).padEnd(32))} ${(r.resets ? when(r.resets) : "").padEnd(13)} ${r.reason}${r.how !== "not checked" ? ` [${r.how}]` : ""}`);
 }
 async function cmdCheck(args) {
+  if (process.stderr.isTTY) process.stderr.write("Testing your subs: free checks first, then one tiny prompt where those can't tell. This can take a minute.\n");
   const rows = await checkSubs(args.filter((a) => !a.startsWith("--")));
   if (args.includes("--json")) { console.log(JSON.stringify({ version: VERSION, checked: Date.now(), subs: rows })); return; }
   printChecks(rows);
@@ -867,7 +909,14 @@ const CLAUDE_MODELS = [
   ["fable", "newest Claude Fable. For your toughest challenges"], ["opus", "newest Claude Opus. Most capable for ambitious work"],
   ["sonnet", "newest Claude Sonnet. Most efficient for everyday tasks"], ["haiku", "newest Claude Haiku. Fastest for quick answers"],
   ["'opus[1m]'", "(also fable[1m], sonnet[1m]): 1M-token context. May use extra usage credits"]];
-function models(s, short) {
+const codexModelsFile = (name) => path.join(CACHE, `codex-models-${name}.json`);
+/** What `codex debug models` says, kept for each account. again: read it even when it is there. */
+async function codexModels(s, again) {
+  const f = codexModelsFile(s.name), b = binFor("codex"); if (!b) return []; if (!again && listed(f, s.name)) return readJSON(f) || [];
+  let j; try { j = JSON.parse((await start(b, ["debug", "models"], { env: envFor("codex", s.dir) })).out); } catch { return []; }
+  if (Array.isArray(j.models)) writeJSON(f, j.models); return j.models || [];
+}
+async function models(s, short) {
   const cache = (f) => { try { return fs.readFileSync(path.join(CACHE, f), "utf8"); } catch { return ""; } };
   switch (s.provider) {
     case "claude": { const al = readJSON(path.join(CACHE, "claude-aliases.json")) || {};
@@ -885,9 +934,7 @@ function models(s, short) {
       return [`- \`auto\`: Cursor picks. ${lines.length} models in all; ids: \`subhub models ${s.name}\``, `- families: ${fam.slice(0, 40).join(", ")}`];
     }
     case "codex": {
-      const r = run(binFor("codex"), ["debug", "models"], { env: envFor("codex", s.dir) });
-      let j; try { j = JSON.parse(r.out); } catch { return []; }
-      return (j.models || []).filter((m) => m.visibility === "list").sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+      return (await codexModels(s)).filter((m) => m.visibility === "list").sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
         .map((m) => `- \`${m.slug}\`: ${m.display_name}. ${(m.description || "").replace(/\.$/, "")}; ${Math.round((m.context_window || 0) / 1000)}K context${(m.input_modalities || []).includes("image") ? "; reads images" : ""}`);
     }
     case "ollama": return (readJSON(path.join(CACHE, "ollama-models.json")) || []).map((m) => {
@@ -921,10 +968,9 @@ function updaterOf(bin) {
 async function refreshModels() {
   const before = {}, after = {}, ids = { cursor: () => modelIds("cursor"), gemini: () => modelIds("gemini"), ollama: () => modelIds("ollama") };
   for (const [p, f] of Object.entries(ids)) before[p] = f();
-  let b;
-  if ((b = binFor("cursor"))) listCursorModels(b);
-  if ((b = binFor("gemini"))) { const r = run(b, ["models"], { timeout: 60000 }); if (r.code === 0 && r.out.trim()) fs.writeFileSync(path.join(CACHE, "gemini-models.txt"), r.out); for (const d of geminiDirs()) geminiWho(b, d, true); }
-  const om = await ollamaModels(); if (om) writeJSON(path.join(CACHE, "ollama-models.json"), om);
+  const cursor = binFor("cursor"), agy = binFor("gemini");
+  const [om] = await Promise.all([ollamaModels(), cursor && listCursorModels(cursor), ...(agy ? ["", ...geminiDirs()].map((d) => geminiWho(agy, d, true)) : [])]);
+  if (om) writeJSON(path.join(CACHE, "ollama-models.json"), om);
   for (const [p, f] of Object.entries(ids)) after[p] = f();
   return Object.keys(ids).map((p) => ({ provider: p, count: after[p].length, added: after[p].filter((x) => !before[p].includes(x)), removed: before[p].filter((x) => !after[p].includes(x)) }));
 }
@@ -961,6 +1007,7 @@ async function cmdUpdate(args) {
   for (const r of rows) console.log(`${r.cli.padEnd(13)} ${r.before === undefined ? "" : `${r.before || "?"}${r.after && r.after !== r.before ? ` → ${r.after}` : ""}`.padEnd(30)} ${r.result}`);
   if (dry) { console.log("\nDry run: nothing was updated."); return; }
   console.log("\nRefreshing model lists…");
+  for (const s of reg.subs) fs.rmSync(codexModelsFile(s.name), { force: true });   // read again when next asked for
   for (const m of await refreshModels()) if (m.count || m.added.length || m.removed.length) console.log(`  ${m.provider.padEnd(7)} ${m.count} model${m.count === 1 ? "" : "s"}${m.added.length ? `; new: ${m.added.join(", ")}` : ""}${m.removed.length ? `; gone: ${m.removed.join(", ")}` : ""}`);
   console.log("  claude  aliases (fable, opus, sonnet, haiku) always run the newest model; `subhub models claude-…` shows what each last ran as");
   await refresh();
@@ -975,6 +1022,7 @@ function whyNotReady(s, now = Date.now()) {
   if (s.state === "signedout") return "signed out";
   if (s.state.startsWith("changed:")) return changedSignIn(s);
   if (s.state === "stopped") return "Ollama isn't running";
+  if (s.provider !== "ollama" && !binFor(s.provider)) return `its command, ${BINARY[s.provider]}, isn't found`;
   const h = healthOf(s, now), age = h.checked ? now - h.checked : 0;
   return usable(h) ? "" : `${healthLine(h)}${age > 3600000 ? `; seen ${ago(age)} ago` : ""}`;
 }
@@ -997,7 +1045,7 @@ async function cmdList(force) {
   const ready = [], off = [], waiting = [], stale = [];
   for (const s of inOrder(reg, now)) {
     if (!isOn(s.name)) { off.push(s.name); continue; }
-    if (s.state === "ok" && isCaller(s) && s.provider !== "claude") continue;
+    if (s.state === "ok" && isCaller(s)) continue;
     const why = whyNotReady(s, now); if (why) { waiting.push(`${s.name} (${why})`); continue; }
     const h = healthOf(s, now), age = h.checked ? now - h.checked : 0;
     if (h.state === "working" && age > 3 * 86400000) stale.push(`${s.name} ${ago(age)} ago`);
@@ -1011,9 +1059,9 @@ async function cmdList(force) {
   for (const s of ready) {
     const m = pref(s.name, "model");
     if (s.provider === "claude") { if (m) out.push("", `**${s.name}**: the user picked \`${m}\`: pass default unless the task needs another.`); firstClaude ||= s; continue; }
-    out.push("", `**${s.name}**${m ? ` (the user picked \`${m}\`: pass default unless the task needs another)` : ""}`, ...models(s, true));
+    out.push("", `**${s.name}**${m ? ` (the user picked \`${m}\`: pass default unless the task needs another)` : ""}`, ...await models(s, true));
   }
-  if (firstClaude) out.push("", `**Every Claude sub** (${ready.filter((s) => s.provider === "claude").map((s) => s.name).join(", ")})`, ...models(firstClaude, true));
+  if (firstClaude) out.push("", `**Every Claude sub** (${ready.filter((s) => s.provider === "claude").map((s) => s.name).join(", ")})`, ...await models(firstClaude, true));
   if (off.length) out.push("", `Turned off by the user, don't use: ${off.join(", ")}`);
   if (waiting.length) out.push("", `Not ready, don't use: ${waiting.join(", ")}. The user fixes sign-ins with \`subhub status\` and re-tests subs with \`subhub check\`.`);
   out.push(...planLines(reg, ready, now));
@@ -1022,8 +1070,8 @@ async function cmdList(force) {
 async function cmdModels(name, json) {
   if (!name) die(2, "name a sub, for example: subhub models gemini-1");
   const s = (await fresh()).subs.find((x) => x.name === name) || die(2, `no sub named '${name}'. subhub list shows them.`);
-  if (json) return emit(JSON.stringify(models(s, false).map((l) => l.match(/^- `'?([^`']+)'?`: (.*)$/)).filter(Boolean).map((m) => ({ id: m[1], about: m[2] }))));
-  emit([`# ${name} models`, "", ...models(s, false)].join("\n"));
+  if (json) return emit(JSON.stringify((await models(s, false)).map((l) => l.match(/^- `'?([^`']+)'?`: (.*)$/)).filter(Boolean).map((m) => ({ id: m[1], about: m[2] }))));
+  emit([`# ${name} models`, "", ...await models(s, false)].join("\n"));
 }
 
 // Claude organizations named in account records on this computer that no folder is signed in to.
@@ -1057,18 +1105,22 @@ async function cmdStatus(args) {
       agents, found: f, advice: hostAdvice(host, now), statusline: { wanted: tracking(), ...tap }, order: inOrder(reg, now).map((s) => s.name), ordered: !!cfg().order?.length, notes: typeof cfg().notes === "string" ? cfg().notes : "" }));
     return;
   }
-  for (const w of eng.drift) console.log(`Warning: ${w}`);
-  console.log("Subs:");
+  for (const w of eng.drift) console.log(paint(YELLOW, `Warning: ${w}`));
+  console.log(reg.subs.length ? paint(BOLD, "Subs:") : "Subs: none yet. Sign in to Claude Code, Codex, Cursor or Antigravity, or start Ollama, then run subhub status --refresh.");
+  const w1 = Math.max(0, ...reg.subs.map((s) => s.email.length)), w2 = Math.max(0, ...reg.subs.map((s) => s.label.length));
   for (const s of reg.subs) {
-    const hh = healthOf(s), seen = hh.checked ? ` (seen ${ago(Date.now() - hh.checked)} ago)` : "";
-    console.log(`  ${s.name.padEnd(10)} ${s.email.padEnd(28)} ${s.label.padEnd(26)} ${isOn(s.name) ? s.state : "off"}${s.state === "ok" ? `, ${hh.state === "unknown" && !hh.reason ? "not checked yet" : healthLine(hh) + seen}` : ""}`);
-    const u = usageOf(s.name, now); if (u?.wins.length) console.log(`  ${"".padEnd(10)} usage: ${usageText(u, now)}`);
+    const hh = healthOf(s), seen = hh.checked ? ` (seen ${ago(Date.now() - hh.checked)} ago)` : "", why = whyNotReady(s, now);
+    const fix = !isOn(s.name) ? `subhub on ${s.name}` : s.state === "signedout" || s.state.startsWith("changed:") ? `subhub signin ${s.name}` : "";
+    const color = !why ? GREEN : !isOn(s.name) || s.state === "stopped" ? DIM : usable(hh) ? RED : HEALTH_INK[hh.state];
+    console.log(`  ${paint(BOLD, s.name.padEnd(10))} ${s.email.padEnd(w1)}  ${paint(DIM, s.label.padEnd(w2))}  ${paint(color, why || (hh.state === "unknown" && !hh.reason ? "signed in, not checked yet" : healthLine(hh) + seen))}${fix ? ` (${fix})` : ""}`);
+    const u = usageOf(s.name, now); if (u?.wins.length && ink()) for (const l of usageBars(u, now)) console.log(`  ${"".padEnd(10)} ${l}`);
+    else if (u?.wins.length) console.log(`  ${"".padEnd(10)} usage: ${usageText(u, now)}`);
   }
   if (tracking()) console.log(`Usage tracking through Claude Code's status line: ${tap.on.length ? `on in ${tap.on.join(", ")}` : "on, but not in place"}${tap.off.length ? `; not in ${tap.off.join(", ")} (subhub tracking on)` : ""}`);
-  console.log("Agents that can start SubHub's sub-agent:");
+  console.log(paint(BOLD, "Agents that can start SubHub's sub-agent:"));
   const here = agents.filter((a) => a.installed || a.connected), wide = Math.max(0, ...here.map((a) => a.name.length)) + 2;
   for (const a of here) {
-    console.log(`  ${a.name.padEnd(wide)}${a.state === "off" ? `not connected (subhub connect ${a.id})` : `connected${a.state === "update" ? `, needs an update (subhub connect ${a.id})` : ""}${{ asks: ", asks before each subhub command", user: ", may ask before each subhub command" }[a.runs] || ""}${a.last ? `, last used ${ago(now - a.last.started)} ago` : ""}`}`);
+    console.log(`  ${a.name.padEnd(wide)}${a.state === "off" ? paint(DIM, `not connected (subhub connect ${a.id})`) : `${paint(GREEN, "connected")}${a.state === "update" ? paint(YELLOW, `, needs an update (subhub connect ${a.id})`) : ""}${{ asks: ", asks before each subhub command", user: ", may ask before each subhub command" }[a.runs] || ""}${a.last ? `, last used ${ago(now - a.last.started)} ago` : ""}`}`);
     if (a.message) console.log(`  ${"".padEnd(wide)}${a.message}`);
   }
   if (!here.length) console.log("  none found on this computer");
@@ -1108,9 +1160,26 @@ async function readStdin(limit) {
   });
   return late ? null : decode(Buffer.concat(parts));
 }
-function gitSnap(cwd) {
-  const st = run("git", ["status", "--porcelain", "-uall"], { cwd }); if (st.code !== 0) return null;
-  return crypto.createHash("sha1").update(st.out + run("git", ["diff"], { cwd }).out).digest("hex");
+/** A look at a git folder: each changed or untracked file with its status, size and time, and the last commit. null outside git. It takes no lock, as the user may be committing. */
+async function gitSnap(cwd) {
+  const git = (...a) => start("git", ["--no-optional-locks", ...a], { cwd });
+  const [st, top, head] = await Promise.all([git("status", "--porcelain", "-uall", "-z"), git("rev-parse", "--show-toplevel"), git("rev-parse", "-q", "--verify", "HEAD")]); if (st.code !== 0) return null;
+  const files = new Map(), l = st.out.split("\0");
+  for (let i = 0; i < l.length - 1; i++) {
+    const p = l[i].slice(3); let s = {}; try { s = fs.lstatSync(path.join(top.out.trim(), p)); } catch {}
+    files.set(p, { line: l[i], key: `${l[i]}|${s.size}|${s.mtimeMs}` });
+    if (/^[RC]/.test(l[i])) files.get(p).line = `${l[i].slice(0, 3)}${l[++i]} -> ${p}`;   // the old name comes after the new one
+  }
+  return { files, head: head.out.trim() };
+}
+/** What changed between two looks at a folder, a line for each file. */
+async function gitChanges(cwd, a, b) {
+  const out = [...b.files].filter(([p, f]) => a.files.get(p)?.key !== f.key).map(([, f]) => f.line);
+  if (a.head !== b.head) {
+    const r = await start("git", a.head ? ["diff", "--no-ext-diff", "--name-status", a.head, b.head] : ["diff-tree", "-r", "--root", "--no-commit-id", "--name-status", b.head], { cwd });
+    out.push(...r.out.trim().split("\n").filter(Boolean).map((x) => `${x.replace("\t", "  ")} (committed)`));
+  } else for (const p of a.files.keys()) if (!b.files.has(p)) out.push(`   ${p} (as in the last commit again, or gone)`);
+  return out;
 }
 
 // Every brief gets this: in a headless run nobody collects background work, and the run would wait on it.
@@ -1120,6 +1189,8 @@ const IDLE = 900;   // default SUBHUB_IDLE: longer than one long command (Claude
 
 /** Records what an ask just found out about a sign-in, so the next `ask auto` picks another sub. */
 function notSignedIn(name, who) { const reg = loadReg(), s = reg.subs.find((x) => x.name === name); if (s) { s.state = who ? `changed:${who.email}` : "signedout"; saveReg(reg); } }
+const readBrief = (f) => { try { return decode(fs.readFileSync(expand(f))); } catch (e) { die(2, `can't read the brief file '${f}' (${e.code || e.message}). Nothing was started.`); } };
+const newId = () => { let id; do id = crypto.randomBytes(3).toString("hex"); while (pexist(jf(id, ""))); return id; };
 async function cmdAsk(argv) {
   cfg(true); const args = [...argv], opt = {};
   for (const f of ["--in", "--brief-file", "--continue", "--model"]) { const i = args.indexOf(f); if (i >= 0) { opt[f] = args[i + 1]; args.splice(i, 2); } }
@@ -1139,7 +1210,9 @@ async function cmdAsk(argv) {
   // cmd.exe can't work in a network folder and moves to the Windows folder: the sub would work there.
   if (WIN && !parent && !opt["--in"] && real(process.cwd()).toLowerCase() === real(process.env.SystemRoot || "C:\\Windows").toLowerCase()) die(2, "subhub was started in the Windows folder, which happens when your own folder is a network folder. Give the network folder a drive letter and work there, or name the folder to work in with --in.");
   if (args.length > 3) die(2, `the brief must be one quoted argument, but there is more after it: ${clip(args.slice(3).join(" "), 60)}. Nothing was started. Quote all of it, or send it on stdin or with --brief-file.`);
-  if (!task) task = opt["--brief-file"] ? decode(fs.readFileSync(expand(opt["--brief-file"]))) : await readStdin(STDIN_WAIT * 1000);
+  const loose = !parent && !task && !opt["--brief-file"] && /\s/.test(args[1] || "");   // maybe `subhub ask <sub> "<brief>"`, with no model named. A brief on stdin still comes first
+  if (!task) task = opt["--brief-file"] ? readBrief(opt["--brief-file"]) : await readStdin(loose ? Math.min(2, STDIN_WAIT) * 1000 : STDIN_WAIT * 1000);
+  if (loose && !task?.trim()) { task = args[1]; model = opt["--model"] || "default"; }
   if (task === null) die(2, `nothing came in on stdin within ${STDIN_WAIT} seconds. Nothing was started. ${parent ? 'Give the message as an argument ("carry on" will do)' : "Give the brief as one quoted argument"}, or save it to a file and use --brief-file.`);
   if (!parent && !task.trim()) die(2, "there is no brief. Nothing was started. Give it as one quoted argument, on stdin or with --brief-file.");
   // Claude Code and Codex sessions identify themselves through their environment (isCaller).
@@ -1149,8 +1222,13 @@ async function cmdAsk(argv) {
   const max = +env.SUBHUB_MAX_DEPTH || 1, depth = +env.SUBHUB_DEPTH || 0;
   if (depth >= max) die(3, `loop guard: depth ${max} reached`);
   env.SUBHUB_DEPTH = String(depth + 1);
-  let reg = loadReg();
-  if (name === "auto") { reg = await fresh(); const p = pickSub(reg); if (!p) die(7, `no sub is ready${reg.subs.length ? ": " + reg.subs.map((x) => `${x.name} (${isCaller(x) || isCaller(x, process.env, false) ? "your own account" : whyNotReady(x) || "not ready"})`).join(", ") : ". No account is signed in yet"}. subhub status shows more.`); name = p.name; }
+  let reg = loadReg(), held = "";   // held: a job's place, taken while picking, so that the next `ask auto` counts it
+  if (name === "auto") {
+    reg = await fresh(); process.on("exit", () => { if (held) rmDir(path.join(JOBS, held)); });
+    const p = alone(() => { const p = pickSub(reg); if (p) { held = newId(); fs.mkdirSync(path.join(JOBS, held), { recursive: true, mode: 0o700 }); writeJSON(jf(held), { id: held, sub: p.name, provider: p.provider, model, folder: process.cwd(), started: Date.now(), state: "running", pid: process.pid, title: clip(task, 70), timeout: 1800, idle: IDLE }); } return p; });
+    if (!p) die(7, `no sub is ready${reg.subs.length ? ": " + reg.subs.map((x) => `${x.name} (${isCaller(x) || isCaller(x, process.env, false) ? "your own account" : whyNotReady(x) || "not ready"})`).join(", ") : ". No account is signed in yet"}. subhub status shows more.`);
+    name = p.name;
+  }
   let s = reg.subs.find((x) => x.name === name);
   if (s?.state !== "ok") { reg = await refresh(); s = reg.subs.find((x) => x.name === name); }   // never refuse on an old look: the user may just have signed in, or started Ollama
   if (!s) die(2, `unknown sub '${name}'. subhub list shows them.`);
@@ -1189,7 +1267,7 @@ async function cmdAsk(argv) {
     if (isShim(bin) && cwd.startsWith("\\\\")) die(2, `${name}'s command can't work in a network folder (${cwd}). Give the folder a drive letter first.`);
     const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
-      const w = claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`); }
+      const w = await claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`); }
       env = envFor("claude", s.dir, env); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";   // documented: no background commands or agents for a headless sub
     } else if (s.provider === "codex") {
@@ -1202,9 +1280,9 @@ async function cmdAsk(argv) {
     Object.assign(job, { bin, stream: c.stream && !env.SUBHUB_PLAIN, settings: !!c.settings });
   }
   prune();
-  do job.id = crypto.randomBytes(3).toString("hex"); while (pexist(jf(job.id, "")));
+  job.id = held || newId();
   fs.mkdirSync(path.join(JOBS, job.id), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(jf(job.id, "brief.txt"), brief); writeJSON(jf(job.id), job);
+  fs.writeFileSync(jf(job.id, "brief.txt"), brief); writeJSON(jf(job.id), job); held = "";
   if (job.bg) {   // a detached runner (this file again) does the work and outlives the caller
     spawn(process.execPath, [SELF, "_run", job.id], { cwd, env, detached: true, stdio: "ignore", windowsHide: true }).unref();
     console.log(`SubHub: started job ${job.id} (${name}, model ${job.model}) in ${cwd}.${process.stdout.isTTY ? `\nCollect it: subhub job wait ${job.id} · progress: subhub job ${job.id} · stop: subhub job stop ${job.id}` : ""}`);
@@ -1233,7 +1311,7 @@ const jtext = (id, f) => { try { return read(jf(id, f)); } catch { return ""; } 
 const ls = (d) => { try { return fs.readdirSync(d); } catch { return []; } };
 const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const ago = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; };
+const ago = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s >= 172800 ? `${Math.floor(s / 86400)}d ${Math.floor(s / 3600) % 24}h` : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; };
 const clip = (v, n = 120) => { const s = String(v ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 /** The most telling argument of a tool call, trimmed. */
 function argOf(o) {
@@ -1252,7 +1330,7 @@ function killTree(pid, sig = "SIGTERM") {
 function jload(id) {
   const j = jget(id); if (!j) return null;
   if (j.state === "running") {
-    const dead = j.pid ? !alive(j.pid) : Date.now() - j.started > 60000, over = Date.now() - j.started > (j.timeout + 300) * 1000;
+    const dead = j.pid ? !alive(j.pid) : Date.now() - j.started > 60000, over = Date.now() - Math.max(j.started, j.active || 0) > (j.timeout + 300) * 1000;
     if (dead || over) {   // its sub CLI may outlive it: SubHub won't kill a pid it can't be sure of (after a reboot pids are reused)
       return jset(id, { state: "interrupted", code: 1, ended: Date.now(), child: null, note: dead ? "Its runner process ended without recording a result (reboot, crash or kill)." : "It ran past its time limit." });
     }
@@ -1274,20 +1352,23 @@ function prune() {   // jobs older than SUBHUB_JOB_DAYS (7) go
   }
 }
 /** Appends timestamped progress lines; an exact repeat of the last line isn't written and doesn't count as activity. */
-function progressLog(id) {
+/** show: also on the terminal, for a person who waits for this job. */
+function progressLog(id, show = false) {
   let last = "", reps = 0;
   const stamp = () => new Date().toTimeString().slice(0, 8);
   return (text) => {
     const t = clip(text, 240); if (!t) return false;
     if (t === last) { reps++; return false; }
     fs.appendFileSync(jf(id, "progress.log"), (reps ? `${stamp()} (the line before repeated ${reps} more times)\n` : "") + `${stamp()} ${t}\n`);
+    if (show && !/^says: /.test(t)) process.stderr.write(paint(DIM, `${stamp()} ${t}`) + "\n");   // the answer itself follows
     last = t; reps = 0; return true;
   };
 }
 function failNote(j) {
-  const w = whyNot(j), how = w ? `It can't be continued: ${w}.` : `Continue it: subhub ask --continue ${j.id} "<what to do next>"`;
+  const s = loadReg().subs.find((x) => x.name === j.sub), h = healthOf(s), out = h.checked >= j.started && ["limit", "nocredits", "noauth"].includes(h.state);   // what this run found out
+  const w = whyNot(j), how = out ? `${j.sub} is ${HEALTH_WORDS[h.state]}${h.resets ? ` until ${when(h.resets)}` : ""}: use another sub (subhub ask auto …).${w || h.state === "noauth" ? "" : ` Later it can go on: subhub ask --continue ${j.id}`}` : w ? `It can't be continued: ${w}.` : `Continue it: subhub ask --continue ${j.id} "<what to do next>"`;
   const head = j.state === "timeout" ? `${j.sub} timed out after ${j.timeout} seconds (exit ${j.code})` : j.state === "stalled" ? `${j.sub} showed no activity for ${j.idle} seconds and was stopped as stalled (exit ${j.code})`
-    : j.state === "stopped" ? `${j.sub} was stopped (exit ${j.code})` : `${j.sub} failed (exit ${j.code})`;
+    : j.state === "stopped" ? `${j.sub} was stopped (exit ${j.code})` : j.state === "interrupted" ? `${j.sub} was interrupted` : `${j.sub} failed (exit ${j.code})`;
   const tail = jtext(j.id, "progress.log").trim().split("\n").slice(-5).join("\n");
   return `SubHub: ${head} (job ${j.id}). ${how}\nLast progress lines:\n${tail}\n`;
 }
@@ -1353,7 +1434,7 @@ const PARSE = {
       else if (b.type === "tool_use") r.log(`${sub}${b.name} ${argOf(b.input)}`);
     }
     else if (e.type === "user") { for (const b of Array.isArray(e.message?.content) ? e.message.content : []) if (b.type === "tool_result" && b.is_error) r.log(`${sub}tool error: ${clip(typeof b.content === "string" ? b.content : JSON.stringify(b.content))}`); }
-    else if (e.type === "result") { r.answer = e.result ?? r.text; r.error = !!e.is_error; r.log(`finished: ${e.subtype || (e.is_error ? "error" : "success")}`); }
+    else if (e.type === "result") { r.answer = e.result ?? r.text; r.own = e.result; r.error = !!e.is_error; r.log(`finished: ${e.subtype || (e.is_error ? "error" : "success")}`); }
     else if (e.type === "rate_limit_event") {
       const info = e.rate_limit_info || {}, w = claudeWindows(info); if (!w.length) return;
       r.usage = w; const f = w.find((x) => x.id === "5h"); if (f) { r.five0 ||= f; r.five1 = f; }
@@ -1388,7 +1469,7 @@ const PARSE = {
       if (e.subtype === "started") r.log(`${k === "function" ? v.name : String(k || "tool").replace(/ToolCall$/, "")} ${argOf(a)}`);
       else if (v.result?.error || v.result?.failure) r.log(`tool error: ${clip(JSON.stringify(v.result.error || v.result.failure))}`);
     }
-    else if (e.type === "result") { r.answer = e.result ?? r.text; r.error = !!e.is_error; r.log(`finished: ${e.subtype || "?"}`); }
+    else if (e.type === "result") { r.answer = e.result ?? r.text; r.own = e.result; r.error = !!e.is_error; r.log(`finished: ${e.subtype || "?"}`); }
   },
   gemini(e, r) {
     const u = e.step_update || e.init || e.result || {};
@@ -1404,23 +1485,24 @@ const PARSE = {
         else { const t = b && d.startsWith(b) ? d : b + d; if (t.trim()) { r.text = t; r.log(`says: ${clip(t)}`); } }
       }
     }
-    else if (e.event === "result") { r.answer = u.response ?? r.text; r.error = !!u.status && u.status !== "SUCCESS"; r.log(`finished: ${u.status || "?"}`); }
+    else if (e.event === "result") { r.answer = u.response ?? r.text; r.own = u.response; r.error = !!u.status && u.status !== "SUCCESS"; r.log(`finished: ${u.status || "?"}`); }
   },
 };
 
 /** Runs one job to the end (in the foreground ask, or in the detached runner) and records the outcome. */
 async function execJob(id) {
-  const j = jget(id), brief = jtext(id, "brief.txt"), say = progressLog(id), t0 = Date.now();
+  const j = jget(id), brief = jtext(id, "brief.txt"), say = progressLog(id, !!process.stderr.isTTY && !j.from); let t0 = Date.now(), ticked = t0;
   let active = t0, saved = t0, why = "", child = null, reject = null, answer = "", code = 0;
   const r = { session: null, text: "", answer: null, error: false, seen: new Set(), buf: {}, log: (t) => { if (say(t)) active = Date.now(); } };
   jset(id, { pid: process.pid, active });
-  const before = gitSnap(j.folder);
+  const before = await gitSnap(j.folder);
   const stop = (w) => { if (why) return; why = w; if (child) killTree(child.pid); if (WIN && child) setTimeout((c) => { c.stdout?.destroy(); c.stderr?.destroy(); }, 2000, child);   // a leftover program can hold its output open after the CLI is gone
     reject?.(Object.assign(new Error(w), { why: w })); };
   const onSig = () => stop("stopped"); const SIGS = WIN ? ["SIGINT", "SIGHUP", "SIGBREAK"] : ["SIGTERM", "SIGINT", "SIGHUP"];
   for (const g of SIGS) process.on(g, onSig);
   const tick = setInterval(() => {
-    const now = Date.now();
+    const now = Date.now(), gap = now - ticked; ticked = now;
+    if (gap > 5000 && child) { active = Math.min(now, active + gap); t0 += gap; }   // the computer slept: that time doesn't count
     if (pexist(jf(id, "stop"))) stop("stopped");
     else if (j.idle && now - active > j.idle * 1000) stop("stalled");
     else if (now - t0 > j.timeout * 1000) stop("timeout");
@@ -1442,7 +1524,7 @@ async function execJob(id) {
         if (l !== lastOut) { active = Date.now(); lastOut = l; }
         let e = null; if (parse && l.trimStart().startsWith("{")) { try { e = JSON.parse(l); } catch {} }
         if (!e) { plain += l + "\n"; return; }
-        events++; const had = r.session; try { parse(e, r); } catch {}
+        r.events = ++events; const had = r.session; try { parse(e, r); } catch {}
         if (r.session && !had) jset(id, { session: r.session });   // as early as possible: even a timed-out job can be continued
       };
       const feed = (k, isErr) => (d) => { (isErr ? errf : raw).write(d); const ls = (rest[k] + d).split(/\r?\n/); rest[k] = ls.pop(); for (const l of ls) line(l, isErr); };
@@ -1451,6 +1533,7 @@ async function execJob(id) {
         child = spawn(p.cmd, p.args, { ...p.opts, cwd: j.folder, env: process.env, detached: !WIN, windowsHide: true, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
         child.on("error", (e) => { errf.write(String(e) + "\n"); r.log(`couldn't start ${j.bin}: ${e.message}`); resolve(127); });
         child.on("close", (c) => resolve(c ?? 1));
+        child.on("exit", () => setTimeout((c) => { c.stdout.destroy(); c.stderr.destroy(); }, 2000, child).unref());   // a program it left running can hold its output open for hours
         if (child.pid) jset(id, { child: child.pid });
         if (input !== undefined) { child.stdin.on("error", () => {}); child.stdin.end(input); }
         child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
@@ -1469,11 +1552,11 @@ async function execJob(id) {
   answer = String(answer || "").trim();
   code = { timeout: 124, stalled: 12, stopped: 13 }[why] ?? (code === 0 && !answer ? 4 : code);
   if (why) say(why === "timeout" ? `timed out after ${j.timeout}s` : why === "stalled" ? `no activity for ${j.idle}s: stopped as stalled` : "stopped");
-  let changes = "";
-  if (before && before !== gitSnap(j.folder)) changes = `SubHub: files in ${j.folder} that changed while ${j.sub} ran (git status; includes anything else working here):\n${run("git", ["status", "--porcelain", "-uall"], { cwd: j.folder }).out.trimEnd()}`;
+  const after = before && await gitSnap(j.folder), diff = !before ? [] : after ? await gitChanges(j.folder, before, after) : ["(git status failed)"];
+  const changes = !diff.length ? "" : `SubHub: files in ${j.folder} that changed while ${j.sub} ran (git status; includes anything else working here):\n${diff.slice(0, 200).join("\n")}${diff.length > 200 ? `\n… and ${diff.length - 200} more` : ""}`;
   fs.writeFileSync(jf(id, "answer.txt"), answer); if (changes) fs.writeFileSync(jf(id, "changes.txt"), changes);
   const fin = jset(id, { state: why === "timeout" ? "timeout" : why || (code === 0 ? "done" : "failed"), code, ended: Date.now(), active, session: r.session || j.session || null, child: null });
-  learn(fin);   // passive learning: every real ask updates the sub's health, for free
+  learn(fin, code && r.events ? r.own || "" : undefined);   // passive learning: every real ask updates the sub's health, for free
   try {   // usage and reset times, free: from the run's own events, or Antigravity's /quota
     if (r.usage) noteUsage(j.sub, r.usage, "ask");
     if (j.provider === "claude" && r.ranOn) {   // what each alias (opus, sonnet…) resolves to now, shown in the model list
@@ -1483,7 +1566,7 @@ async function execJob(id) {
     if (!j.probe) learnCost(j.sub, r.five0, r.five1);
     if (r.rejected) setHealth(j.sub, { state: "limit", reason: `${r.rejected.label} limit used up`, resets: r.rejected.resets }, "ask");
     else if (r.usage && j.provider === "claude" && !r.overage) limitFromUsage(j.sub, r.usage, "ask");
-    if (j.provider === "gemini") { const s = loadReg().subs.find((x) => x.name === j.sub), w = s && await agyQuota(s); if (w) { noteUsage(j.sub, w, "quota"); limitFromUsage(j.sub, w, "quota"); } }
+    if (j.provider === "gemini" && !j.probe) aside("_quota", j.sub);
   } catch {}
   return fin;
 }
@@ -1493,7 +1576,7 @@ async function cmdJobs(args) {
   const all = ls(JOBS).map(jload).filter((j) => j && !j.probe).sort((a, b) => b.started - a.started).filter((j, i) => j.state === "running" || i < 20), now = Date.now();
   if (args.includes("--json")) { console.log(JSON.stringify(all.map((j) => ({ ...j, sinceActivity: now - (j.active || j.started), continuable: !whyNot(j) })))); return; }
   if (!all.length) { console.log("No jobs yet."); return; }
-  for (const j of all) console.log(`${j.id}  ${j.state.padEnd(11)} ${j.sub.padEnd(10)} ${(ago(now - j.started) + " ago").padEnd(10)} ${j.state === "running" ? `active ${ago(now - (j.active || j.started))} ago  ` : ""}${j.title || ""}`);
+  for (const j of all) console.log(`${j.id}  ${paint(j.state === "done" ? GREEN : j.state === "running" ? BOLD : j.state === "stopped" ? DIM : RED, j.state.padEnd(11))} ${j.sub.padEnd(10)} ${paint(DIM, (ago(now - j.started) + " ago").padEnd(11))} ${j.state === "running" ? `active ${ago(now - (j.active || j.started))} ago  ` : ""}${j.title || ""}`);
 }
 async function cmdJob(args) {
   const verb = ["tail", "result", "wait", "stop"].includes(args[0]) ? args[0] : "show", id = verb === "show" ? args[0] : args[1];
@@ -1504,7 +1587,7 @@ async function cmdJob(args) {
   else if (verb === "result") { if (j.state === "running") { console.log(describe(j)); process.exit(14); } finish(j); }
   else if (verb === "wait") {
     const until = Date.now() + (args[2] === undefined ? 600 : Math.max(0, +args[2] || 0)) * 1000;
-    while (j.state === "running" && Date.now() < until) { await sleep(Math.min(1000, Math.max(50, until - Date.now()))); j = jload(id) || (pexist(jf(id, "job.json")) ? j : die(2, `no job '${id}' any more.`)); }
+    while (j.state === "running" && Date.now() < until) { await sleep(Math.min(250, Math.max(50, until - Date.now()))); j = jload(id) || (pexist(jf(id, "job.json")) ? j : die(2, `no job '${id}' any more.`)); }
     if (j.state === "running") { console.log(describe(j, 5, true)); process.exit(14); }
     finish(j);
   } else {
@@ -1538,13 +1621,11 @@ async function ollamaShow(model) {
 }
 async function ollamaModels() {
   let tags; try { tags = await oapi("/api/tags", undefined, { timeout: 3000 }); } catch { return null; }
-  const out = [];
-  for (const m of tags.models || []) {
+  return Promise.all((tags.models || []).map(async (m) => {
     const name = m.name || m.model; let s = { caps: [], ctx: 0, size: "" };
     try { s = await ollamaShow(name); } catch {}
-    out.push({ name, caps: s.caps, ctx: s.ctx, size: s.size, cloud: !!(m.remote_host || /:cloud$|-cloud$/.test(name)) });
-  }
-  return out;
+    return { name, caps: s.caps, ctx: s.ctx, size: s.size, cloud: !!(m.remote_host || /:cloud$|-cloud$/.test(name)) };
+  }));
 }
 function ollamaDefault(reg) {   // the user's pick, else the first local model that can use tools, else the first model
   const o = reg.subs.find((s) => s.provider === "ollama"); const p = o && pref(o.name, "model"); if (p) return p;
@@ -2031,7 +2112,6 @@ async function cmdInstall({ want = [], check = false } = {}) {
     fs.mkdirSync(path.dirname(LINK), { recursive: true });
     if (ourLink()) { fs.rmSync(LINK, { force: true }); fs.symlinkSync(path.join(BIN, "subhub"), LINK); }
     else console.log(`  ${tilde(LINK)} is something else, so it was left alone. SubHub is ${tilde(launcher())}.`);
-    if (!(process.env.PATH || "").split(":").includes(path.dirname(LINK))) console.log("  To type subhub in a terminal, add ~/.local/bin to your PATH.");
   }
   console.log(`SubHub ${VERSION}: installed (${launcher()})`);
   const were = HARNESSES.map((h) => ({ h, on: look(h).connected, ask: runs(h) === "asks" })).filter((x) => x.on);   // before migrate changes any of it
@@ -2045,9 +2125,11 @@ async function cmdInstall({ want = [], check = false } = {}) {
   if (add.length) { console.log("Connecting…"); for (const h of add) connect(h); }
   if (!HARNESSES.some(pluginOf)) for (const f of [".claude-plugin", ".agents", "source.json"]) fs.rmSync(path.join(KEPT, f), { recursive: true, force: true });
   if (check) { console.log("Testing your subs: free checks first, then one tiny prompt where those can't tell."); printChecks(await checkSubs()); }
-  const left = HARNESSES.filter((h) => present(h) && !look(h).connected);
-  if (left.length) console.log(`Found, not connected: ${left.map((h) => h.name).join(", ")}.\nOffer SubHub's sub-agent to the ones you want: subhub connect ${left.map((h) => h.id).join(" ")}`);
+  const left = HARNESSES.filter((h) => present(h) && !look(h).connected), onPath = WIN || (ourLink() && (process.env.PATH || "").split(":").includes(path.dirname(LINK)));
+  if (left.length) console.log(`Found, not connected: ${left.map((h) => h.name).join(", ")}.\nOffer SubHub's sub-agent to the ones you want: ${onPath ? "subhub" : tilde(launcher())} connect ${left.map((h) => h.id).join(" ")}`);
   console.log(`Done.${check ? "" : " `subhub check` tests which subs work (it sends some of them one tiny prompt)."}`);
+  // new terminal windows are login shells on a Mac, and usually not on Linux
+  if (!onPath && ourLink()) console.log(`\nTo type just subhub, run this once, then open a new terminal:\n  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/${/zsh/.test(process.env.SHELL || "") ? (MAC ? ".zprofile" : ".zshrc") : MAC ? ".bash_profile" : ".bashrc"}`);
 }
 /** Takes SubHub out of every harness and off PATH. The sign-ins, settings and jobs in ~/.subhub stay: only the user deletes those. */
 function cmdUninstall() {
@@ -2109,6 +2191,7 @@ async function cmdSignin(args) {
   if (s.provider === "ollama") { console.log("Ollama has no sign-in (cloud models: run `ollama signin`)."); return; }
   console.log(`Sign in as ${s.email}.`);
   const r = s.provider === "claude" ? inherit(b, ["auth", "login", "--email", s.email], envFor("claude", s.dir)) : s.provider === "codex" ? inherit(b, ["login"], envFor("codex", s.dir)) : inherit(b, s.provider === "cursor" ? ["login"] : []);
+  if (s.provider === "codex") fs.rmSync(codexModelsFile(s.name), { force: true });   // another account may have other models
   if (r.status === 0) anew(); else process.exitCode = 1;
   await refresh();
 }
@@ -2132,7 +2215,7 @@ async function agySignin(bin, dir, name, reg, expect = "") {
   const after = agyKeyringStamp(); if (before && after !== before) problems.push(`the default Antigravity sign-in in the system keyring changed (${before} → ${after})`);
   const files = []; const walk = (d, k = 0) => { for (const f of ls(d)) { const p = path.join(d, f); if (isDir(p) && k < 3) walk(p, k + 1); else if (/token|oauth|cred/i.test(f)) files.push(f); } }; walk(dir);
   if (!files.length) problems.push(`no sign-in file was saved in ${dir} (did the sign-in finish?)`);
-  const who = files.length ? geminiWho(bin, dir) : null;   // who signed in, read from the folder itself
+  const who = files.length ? await geminiWho(bin, dir) : null;   // who signed in, read from the folder itself
   const reg2 = await refresh(), mine = reg2.subs.find((x) => x.provider === "gemini" && x.dir && real(x.dir) === real(dir)), one = reg2.subs.find((x) => x.provider === "gemini" && !x.dir);
   if (first && (!one || one.state !== "ok" || one.email !== first.email)) problems.push(`${first.name} no longer reports ${first.email}`);
   if (who && first && who.email === first.email) problems.push(`${name} signed in as the same Google account as ${first.name} (${first.email}); SubHub won't add it twice. Run this again and pick another account`);
@@ -2196,8 +2279,16 @@ function engines() {
 }
 
 // ---------------------------------------------------------------- main
+/** The text at the top of this file, or only the part about one command. */
+function help(one) {
+  const ls = fs.readFileSync(SELF, "utf8").split("\n"), all = ls.slice(1, ls.findIndex((l) => l.startsWith("import "))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
+  const part = one ? all.split(/\n(?=  subhub )/).slice(1).map((b) => b.split("\n\n")[0]).filter((b) => new RegExp(`(^  | · )subhub (on\\|)?${one}\\b`).test(b)) : [];
+  console.log(part.length ? part.join("\n") : all);
+}
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = rest.filter((x) => x.startsWith("--")), words = rest.filter((x) => !x.startsWith("--"));
+const isHelp = (x) => x === "--help" || x === "-h";
+if ((["ask", "set", "ollama"].includes(cmd) ? rest.slice(0, 1) : rest).some(isHelp)) { help(cmd); process.exit(0); }   // before anything runs: update, uninstall and check act at once
 switch (cmd) {
   case "list": await cmdList(rest.includes("--refresh")); break;
   case "models": await cmdModels(words[0], flags.includes("--json")); break;
@@ -2205,6 +2296,8 @@ switch (cmd) {
   case "jobs": await cmdJobs(rest); break;
   case "job": await cmdJob(rest); break;
   case "_run": { let j; try { j = await execJob(rest[0]); } catch (e) { j = jset(rest[0], { state: "failed", code: 1, ended: Date.now(), note: String(e.message || e) }); } process.exit(j.code ?? 1); }
+  case "_quota": { const s = loadReg().subs.find((x) => x.name === rest[0]), w = s && await agyQuota(s); if (w) { noteUsage(s.name, w, "quota"); limitFromUsage(s.name, w, "quota"); } break; }
+  case "_models": await Promise.all(loadReg().subs.filter((x) => rest.includes(x.name)).map((s) => { const b = binFor(s.provider); return !b ? 0 : s.provider === "cursor" ? listCursorModels(b) : s.provider === "gemini" ? geminiWho(b, s.dir, true) : s.provider === "codex" ? codexModels(s, true) : 0; })); break;
   case "status": await cmdStatus(rest); break;
   case "refresh": await refresh(); console.log("Refreshed."); break;
   case "install": {   // --no-rules and --no-check were for things install no longer does on its own
@@ -2231,5 +2324,6 @@ switch (cmd) {
   case "ollama": await cmdOllama(rest); break;
   case "hook": break;   // 0.10.0-alpha and older had a hook here, and a plugin copy that old may still call it: do nothing, block nothing
   case "version": case "--version": console.log(`subhub ${VERSION}`); break;
-  default: { const ls = fs.readFileSync(SELF, "utf8").split("\n"); console.log(ls.slice(1, ls.findIndex((l) => l.startsWith("import "))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n")); }
+  case undefined: case "help": case "--help": case "-h": help(words[0]); break;
+  default: die(2, `unknown command '${cmd}'. Nothing was done. subhub help lists the commands.`);
 }
