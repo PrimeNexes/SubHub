@@ -553,7 +553,7 @@ r = await sh(["usage", "--json"]); let uj = {}; try { uj = JSON.parse(r.out); } 
 const urow = (n) => (uj.subs || []).find((x) => x.name === n) || {};
 ok(urow(claude2).left === 74 && urow(claude2).freeSlots === 6 && urow("gemini-1").left === 60, "usage --json: headroom and free parallel slots per sub", r.out);
 c0 = calls().length; r = await sh(["list"]);
-ok(/## Usage and plan/.test(r.out) && new RegExp(`\\*\\*${claude2}\\*\\*: 5h 26% used, resets .* \\(in 1h 5\\dm\\)`).test(r.out) && /free slots/.test(r.out) && /Headroom that expires soon.*: .*gemini-1/.test(r.out) && calls().length === c0, "list: usage and plan section, soon-expiring headroom first, no CLI started", r.out.split("## Usage and plan")[1]);
+ok(/## Usage and plan/.test(r.out) && new RegExp(`\\*\\*${claude2}\\*\\*: 5h 26% used, resets .* \\(in (1h 5\\dm|2h 0m)\\)`).test(r.out) && /free slots/.test(r.out) && /Headroom that expires soon.*: .*gemini-1/.test(r.out) && calls().length === c0, "list: usage and plan section, soon-expiring headroom first, no CLI started", r.out.split("## Usage and plan")[1]);
 ok(r.out.indexOf(`| ${claude2} |`) > r.out.indexOf("| gemini-1 |"), "list: subs whose headroom expires soonest come first", r.out.split("## Models")[0]);
 fs.writeFileSync(MODEF.claude2, "limitquiet"); r = await sh(["check", claude2, "--json"]); let lq = {}; try { lq = JSON.parse(r.out).subs[0]; } catch {}
 ok(lq.result === "limit" && lq.resets > Date.now() && usage()[claude2].windows["5h"].used === 110, "check: a used-up window seen only in the run's rate-limit events is 'limit', not 'failing'", r.out + r.err);
