@@ -29,7 +29,7 @@ struct AgentView: View {
                 }
             } footer: {
                 Text(agent.native
-                     ? "\(agent.name) sees one more sub-agent, called subhub, next to its own. It starts it when it wants to, or when you ask. SubHub adds no hooks and writes nothing in CLAUDE.md or AGENTS.md."
+                     ? "\(agent.name) sees one more sub-agent, called subhub, next to its own, with your accounts and what each is for. It starts it when a task suits one, or when you ask. SubHub adds no hooks and writes nothing in CLAUDE.md or AGENTS.md."
                      : agent.note)
             }
             if agent.connected {

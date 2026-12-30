@@ -48,7 +48,7 @@ import tty from "node:tty";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.11.0-alpha";
+const VERSION = "0.12.0-alpha";
 const WIN = process.platform === "win32", MAC = process.platform === "darwin";
 const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
@@ -378,12 +378,13 @@ async function refresh() {
     const o = reg.subs.find((x) => x.name === s.name);
     if (o && s.health && (!o.health || s.health.checked > o.health.checked)) o.health = s.health;
   }
-  sortSubs(reg); reg.refreshed = Date.now(); saveReg(reg);
+  sortSubs(reg); reg.refreshed = Date.now(); saveReg(reg); syncAgents();
   return reg;
 }
 async function fresh(force) {
   const reg = loadReg();
-  return force || !reg.subs.length || Date.now() - (reg.refreshed || 0) > 120000 ? refresh() : reg;
+  if (force || !reg.subs.length || Date.now() - (reg.refreshed || 0) > 120000) return refresh();
+  syncAgents(); return reg;
 }
 
 // ---------------------------------------------------------------- settings (~/.subhub/config.json)
@@ -679,7 +680,7 @@ function hostAdvice(host, now = Date.now()) {
 }
 /** The "Usage and plan" section of subhub list: windows and resets per sub, parallel slots, whose headroom expires first. */
 function planLines(reg, ready, now = Date.now()) {
-  const out = ["", "## Usage and plan", "", "Using subs is your choice; this is here to plan with if you do. Independent pieces can run in parallel across subs, up to each sub's free slots. Unused headroom is lost at its reset. `subhub usage` shows fresher numbers: they change as jobs run."];
+  const out = ["", "## Usage and plan", "", "Use subs without being asked where one fits the task better than you do or can work next to you; do small steps yourself. Independent pieces can run in parallel across subs, up to each sub's free slots. Unused headroom is lost at its reset. `subhub usage` shows fresher numbers: they change as jobs run."];
   const host = reg.subs.find((s) => isCaller(s)), run = runningJobs();
   const adv = hostAdvice(host, now); if (adv.text) out.push("", adv.text);
   out.push("");
@@ -1787,7 +1788,7 @@ const HARNESSES = [
   { id: "copilot", name: "GitHub Copilot", bins: ["copilot"], seen: [process.env.COPILOT_HOME || at(".copilot")], agent: path.join(process.env.COPILOT_HOME || at(".copilot"), "agents", "subhub.agent.md"), head: 'tools: ["execute"]\n',
     wait: 240, how: "with the longest first wait the shell tool offers (use a short one for the other commands)", note: "One file serves Copilot CLI and Copilot in VS Code.",
     hint: `Start it with: copilot --allow-tool='shell(${CALL}:*)'`, me: (e) => !!e.COPILOT_CLI || e.AI_AGENT === "github_copilot_vscode_agent" },
-  { id: "gemini-cli", name: "Gemini CLI", bins: ["gemini"], seen: [], agent: path.join(process.env.GEMINI_CLI_HOME || HOME, ".gemini", "agents", "subhub.md"), narrow: true,   // its own prompt sends work to any sub-agent that loosely fits
+  { id: "gemini-cli", name: "Gemini CLI", bins: ["gemini"], seen: [], agent: path.join(process.env.GEMINI_CLI_HOME || HOME, ".gemini", "agents", "subhub.md"),
     head: "kind: local\ntools:\n  - run_shell_command\nmax_turns: 30\ntimeout_mins: 60\n", wait: 240,   // it stops a command that prints nothing for 300 seconds
     perm: { file: { path: path.join(process.env.GEMINI_CLI_HOME || HOME, ".gemini", "policies", "subhub.toml"), get text() { return stamp(`# ${MARK}\n` + each((c) => `[[rule]]\ntoolName = "run_shell_command"\ncommandPrefix = ${JSON.stringify(c)}\ndecision = "allow"\npriority = 100\n`).join("\n")); } } }, me: (e) => !!e.GEMINI_CLI },
   { id: "grok", name: "Grok Build", bins: ["grok"], seen: [process.env.GROK_HOME || at(".grok")], agent: path.join(process.env.GROK_HOME || at(".grok"), "agents", "subhub.md"), wait: 100, how: "and collect its result if it moves to the background",
@@ -1823,10 +1824,25 @@ const present = (h) => h.bins.some((b) => which(b)) || h.seen.some(pexist);
 /** Which harness ran this command, from the environment it gives its commands; null when that says nothing. */
 const callerHarness = (e = process.env) => HARNESSES.find((h) => h.me?.(e))?.id || null;
 
+/** The subs a harness can start and what each is for, for its sub-agent's description: the one text every agent has in view from the start. Not the account the harness itself runs on by default, and nothing that changes by the hour, such as usage. */
+function roster(h) {
+  const subs = ranked(loadReg()).filter((s) => isOn(s.name) && s.state === "ok" && !(s.provider === h.id && !s.dir)); if (!subs.length) return "";
+  const out = []; let room = 370;
+  for (const s of subs) { const t = `${s.name} (${clip(pref(s.name, "use_for") || USE_FOR[s.provider], 90)})`; if ((room -= t.length + 2) < 0) break; out.push(t); }
+  return `Subs now: ${out.join("; ")}${out.length < subs.length ? `; ${subs.length - out.length} more in \`subhub list\`` : ""}. `;
+}
+/** Brings the roster in the connected agents' files up to date. Only files this same version wrote and nobody changed: the rest is for install and connect. */
+function syncAgents() {
+  if (cfgProblem()) return;   // it can't tell which subs are off
+  for (const h of HARNESSES) try {
+    if (!h.agent || readText(h.agent)?.match(MARKED)?.[1] !== VERSION) continue;
+    const f = wanted(h, runs(h) === "asks").find((x) => x.path === h.agent); if (f && fileState(f) === "old") fs.writeFileSync(f.path, f.text);
+  } catch {}   // an agent's sandbox may not let it write there: the next command outside does it
+}
+
 // ---------- the sub-agent itself: one relay, written once and fitted to each harness
-const ABOUT = "Runs one self-contained task on another of the user's AI subscriptions (another Claude account, Codex, Cursor, Antigravity or Ollama) through SubHub and returns its answer. ";
-const WHEN = "Optional: the built-in sub-agents stay fine to use. Pick it when the user asks for another subscription or model, or when you want one. ";
-const ONLY = "Use it only when the user asks for SubHub, a sub, or another subscription. ";
+const ABOUT = (named) => `Runs one self-contained task on another of the user's AI subscriptions${named ? "" : " (another Claude account, Codex, Cursor, Antigravity or Ollama)"} through SubHub and returns its answer. Most subs are full agents: files, shell, web. `;
+const WHEN = "Use it proactively, without being asked, for a self-contained piece of work that suits a sub: a second opinion or review from another model family, very long documents, PDFs or images, web research, parallel side work, or when your own usage runs low. Not for small steps or work that needs this conversation. ";
 const BRIEF = "The sub starts fresh, so write a complete brief, without secrets. An optional first line `use: <sub> [model]` picks the sub; `continue: <job id>` follows up.";
 function relay(h, call = CALL) {
   const file = h.brief === "file", both = h.id === "claude", ps = (WIN && !file) || both, ask = `${call} ask --bg <sub> <model>`;   // on Windows most agents use PowerShell; Claude Code has Git Bash, PowerShell or both, and its text is the same everywhere
@@ -1865,7 +1881,7 @@ const MARK = "Written by SubHub @@";   // stamp() fills in the version and a che
 const OURS = ["ok", "old", "edited"], MARKED = /Written by SubHub (\S+) #([0-9a-f]{8})/, sum = (t) => crypto.createHash("sha1").update(t.replace(/\r\n/g, "\n").replace(MARKED, MARK)).digest("hex").slice(0, 8);
 const stamp = (t) => t.replace(MARK, () => `Written by SubHub ${VERSION} #${sum(t)}`);
 function agentText(h, { ask = false, call = CALL } = {}) {
-  const about = ABOUT + (h.narrow ? ONLY : WHEN) + BRIEF, head = typeof h.head === "function" ? h.head(ask) : h.head || "", body = relay(h, call);
+  const subs = roster(h), about = ABOUT(subs) + WHEN + subs + BRIEF, head = typeof h.head === "function" ? h.head(ask) : h.head || "", body = relay(h, call);
   if (h.fmt === "toml") return stamp(`# ${MARK}\nname = "subhub"\ndescription = ${JSON.stringify(about)}\nmodel_reasoning_effort = "low"\ndeveloper_instructions = '''\n${body}'''\n\n[features]\napps = false\nplugins = false\nmemories = false\n\n[skills]\ninclude_instructions = false\n`);
   if (h.fmt === "json") return stamp(JSON.stringify({ name: "subhub", description: about, prompt: `${body}\n<!-- ${MARK} -->`, ...h.more?.(ask) }, null, 2) + "\n");
   return stamp(`---\n${h.unnamed ? "" : "name: subhub\n"}description: ${JSON.stringify(about)}\n${head}# ${MARK}\n---\n\n${body}`);
@@ -2229,7 +2245,7 @@ async function agySignin(bin, dir, name, reg, expect = "") {
 }
 function cmdRemove(name) {
   const reg = loadReg(), s = reg.subs.find((x) => x.name === name) || die(2, `unknown sub '${name}'.`);
-  fs.appendFileSync(IGN, `${s.provider}:${s.dir}\n`); reg.subs = reg.subs.filter((x) => x !== s); saveReg(reg);
+  fs.appendFileSync(IGN, `${s.provider}:${s.dir}\n`); reg.subs = reg.subs.filter((x) => x !== s); saveReg(reg); syncAgents();
   console.log(`Removed ${name}. Its sign-in stays; SubHub won't add it back. Undo: delete that line from ${IGN}.`);
 }
 /** subhub set <sub> use_for|model|notes [text] · set order [sub…] · set notes [text]. Nothing after it clears the setting. */
@@ -2243,11 +2259,11 @@ function cmdSet(args) {
     const v = more.join(" ").trim(); if (b === "model" && v && !/^[A-Za-z0-9._:/\[\]-]+$/.test(v)) die(2, `'${v}' isn't a model name.`);
     c.subs[a] = { ...c.subs[a], [b]: b === "model" && v === "default" ? "" : v }; if (!c.subs[a][b]) delete c.subs[a][b];
   }
-  c.order ||= []; writeJSON(CFG, c); console.log("Saved.");
+  c.order ||= []; writeJSON(CFG, c); syncAgents(); console.log("Saved.");
 }
 async function cmdOnOff(on, name) {
   if (!loadReg().subs.some((x) => x.name === name)) die(2, `unknown sub '${name}'.`);
-  const c = cfg(true); c.subs ||= {}; c.subs[name] ||= {}; c.subs[name].on = on; c.order ||= []; writeJSON(CFG, c);
+  const c = cfg(true); c.subs ||= {}; c.subs[name] ||= {}; c.subs[name].on = on; c.order ||= []; writeJSON(CFG, c); syncAgents();
   console.log(`${name} is ${on ? "on" : "off"}.`);
   if (on) return;
   // off means off: nothing of this sub keeps running. A stopped job can be continued once the sub is on again.

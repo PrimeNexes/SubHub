@@ -1,13 +1,31 @@
 ---
 name: subhub
-description: How to run work on the user's other AI subscriptions ("subs" - other Claude accounts, Codex, Cursor, Antigravity, Ollama) through SubHub. Use when the user asks for a sub, another subscription or a model from another vendor, or when you have decided to use one. Optional - your own work and the built-in sub-agents stay fine.
+description: Hands work to the user's other AI subscriptions ("subs" - other Claude accounts, Codex, Cursor, Antigravity, Ollama) through SubHub. Use it proactively, without being asked, at the start of any larger task and for a second opinion or code review from another model family, very long documents, PDFs or images, web research, parallel side work, or when your own usage runs low. Also when the user names a sub, another subscription or another vendor's model.
 ---
 
 # SubHub: the user's other AI subscriptions as sub-agents
 
-SubHub provides sub-agents; it never decides for you. Use a sub when the user asks for one or when you want one, for example for side or parallel work, a second opinion from another model family, or a very long document. Otherwise work as you always do.
+The user connected SubHub so that you use their subs on your own, without being asked. At the start of a larger task, run `subhub list` once and see which pieces a sub could take. Small steps, and work that needs this conversation, stay with you.
 
 A sub is a full agent on another account: it reads and edits files, runs commands and searches the web, with no approval prompts. It starts fresh and can't ask questions.
+
+## What the subs can do
+`subhub list` has the live version for this computer: which subs are ready, what the user wants each used for, its models, limits and free slots. Go by that where it differs.
+
+| Sub | Give it | Good to know |
+|---|---|---|
+| `claude-N` | big side tasks, or work to move off an account near its limit | full Claude Code, with that account's skills and MCP servers; a 1M-token context with `'opus[1m]'` or `'sonnet[1m]'` |
+| `codex-N` | a second opinion, code review, debugging | full Codex agent on OpenAI models; reads images |
+| `cursor-N` | coding with a model you can't reach otherwise | full Cursor agent with its MCP servers; every model on the Cursor plan |
+| `gemini-N` (Antigravity) | very long documents, PDFs, images, audio, video, web research | full agent on Google models; the Flash models have a 1M-token context |
+| `ollama-N` | private data on a local model, bulk work | free when local; `subhub list` says which models have tools, see images or transcribe `.wav` files |
+
+| When you have | Do |
+|---|---|
+| a risky change, a hard bug or a design choice | ask a sub from another model family for a review, "report only" |
+| input too big for your context | give the file paths to a sub with a 1M-token context |
+| independent pieces | start several subs at once, each with its own files |
+| your own usage running low | move the self-contained pieces to a sub |
 
 ## The simple way: the `subhub` sub-agent
 If your sub-agents include `subhub` (`subhub:subhub` when it came as a plugin), start it like any other, with the whole task as its prompt. It runs the task on a sub and returns the answer and a job id.

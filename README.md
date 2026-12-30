@@ -1,6 +1,6 @@
 # SubHub (alpha)
 
-SubHub gives any AI agent on your computer sub-agents that run on your other AI subscriptions. Your agent starts one when it, or you, want to; the rest of the time SubHub does nothing.
+SubHub gives any AI agent on your computer sub-agents that run on your other AI subscriptions. Your agent knows which ones you have and what each is good at, and starts one by itself when a task suits it, or when you ask.
 
 > **Alpha.** SubHub is early and changes often. Commands, settings and file locations may change between versions.
 > - It's developed and used on macOS. Linux and Windows are covered only by an automated test against stand-in CLIs.
@@ -55,6 +55,8 @@ To update SubHub, run the installer again. It also updates the agents you connec
 
 `subhub connect <id…>` writes one sub-agent, called `subhub`, in that agent's own format and folder. The agent lists it next to its built-in sub-agents. `subhub connect all` connects every agent found on this computer. Start a new session to see the change (restart Codex).
 
+**Agents use it on their own.** The sub-agent's description tells the agent to start it without being asked for a second opinion, a very long document, PDFs and images, web research, parallel side work, or when its own usage runs low, and to keep small steps to itself. It also names your subs and what each is for, so the agent knows them from the start of a session. SubHub keeps that list current when you add, remove, turn on or off, reorder or describe a sub; sessions that are already open keep the old one. The agent still makes the final decision. To steer it, change what a sub is for (`subhub set <sub> use_for "…"`) or turn it off (`subhub off <sub>`).
+
 | Agent | Id | File | Runs `subhub` without asking? |
 |---|---|---|---|
 | Claude Code | `claude` | `~/.claude/agents/subhub.md` | Yes, entries in `~/.claude/settings.json` |
@@ -104,12 +106,12 @@ subhub uninstall
 
 ### Other ways to get it
 
-- **As a Claude Code plugin:** `/plugin marketplace add PrimeNexes/SubHub`, then `/plugin install subhub@subhub`. The sub-agent is then called `subhub:subhub`, and the two skills come with it. You still need the installer above for the `subhub` command. Then run `subhub connect claude`: it sees the plugin, writes no files of its own and adds only the permission entries. Keep both at the same version: `subhub status` warns you when they differ. The next `subhub install` or `connect claude` replaces an older plugin with the files; a newer one stays.
+- **As a Claude Code plugin:** `/plugin marketplace add PrimeNexes/SubHub`, then `/plugin install subhub@subhub`. The sub-agent is then called `subhub:subhub`, and the two skills come with it. A plugin's files are the same for everyone, so its description can't name your own subs: there the `subhub` skill has the agent run `subhub list`. You still need the installer above for the `subhub` command. Then run `subhub connect claude`: it sees the plugin, writes no files of its own and adds only the permission entries. Keep both at the same version: `subhub status` warns you when they differ. The next `subhub install` or `connect claude` replaces an older plugin with the files; a newer one stays.
 - **Only the skills, for any agent that reads [Agent Skills](https://agentskills.io):** `npx skills add PrimeNexes/SubHub`. You need the installer here too. SubHub counts these copies as yours, so it won't update or remove them.
 
 ### Upgrading from 0.10 and older
 
-Older versions pushed agents towards subs. Run the installer again and it removes:
+Older versions pushed agents towards subs with a hook and always-on rules. Now only the sub-agent's own description (and the skill) does that. Run the installer again and it removes:
 - the always-on rule in `CLAUDE.md` and in Codex's and Antigravity's `AGENTS.md` (the rest of each file stays as it was)
 - the redirect hook and its settings
 - the status line step, unless you had set `"statusline": true`
