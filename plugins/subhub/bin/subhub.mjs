@@ -2298,7 +2298,7 @@ const remoteLog = (name) => path.join(CACHE, `remote-${name}.log`), remoteName =
 /** When a process began, in milliseconds, or 0. Process ids are used again, after a restart above all: a pid alone doesn't prove that a program is still ours to stop. */
 function born(pid) {
   if (!alive(pid)) return 0;
-  if (WIN) return +run("powershell", ["-NoProfile", "-Command", `[DateTimeOffset]::new((Get-Process -Id ${+pid}).StartTime).ToUnixTimeMilliseconds()`]).out.trim() || 0;
+  if (WIN) return +run(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", `[DateTimeOffset]::new((Get-Process -Id ${+pid}).StartTime).ToUnixTimeMilliseconds()`]).out.trim() || 0;
   return Date.parse(run("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).out.trim() + " UTC") || 0;
 }
 const ourPid = (r) => !!r?.pid && !!r.born && Math.abs(born(r.pid) - r.born) < 3000;
@@ -2335,9 +2335,11 @@ Sign-ins open a browser on this computer, so they need the user here. \`subhub r
   put("CLAUDE.md", "@AGENTS.md\n"); return DESK;
 }
 const saidLast = (t) => clip(t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim().split("\n").filter((l) => l.trim() && !/^(WARNING:|\{)/.test(l)).pop() || "it gave no reason", 220);
+/** Windows: a program started without a console loses what the programs it starts print, and they open windows. So this file, started that way, starts it in a hidden console. */
+function keep([bin, ...args]) { const p = prep(bin, args), c = spawn(p.cmd, p.args, { ...p.opts, stdio: "inherit", windowsHide: true }); c.on("error", (e) => { console.error(e.message); process.exit(127); }); c.on("exit", (code) => process.exit(code ?? 1)); }
 /** Starts a program that has to keep running, and watches its first seconds. → { pid, born, url } or { problem, ask } (ask: it wants the user's answer first). */
 async function keepRunning(s, bin, args, cwd) {
-  const log = remoteLog(s.name), fd = fs.openSync(log, "w", 0o600), p = prep(bin, args), text = () => { try { return read(log); } catch { return ""; } }; let over = false, c;
+  const log = remoteLog(s.name), fd = fs.openSync(log, "w", 0o600), p = WIN ? { cmd: process.execPath, args: [SELF, "_keep", bin, ...args] } : prep(bin, args), text = () => { try { return read(log); } catch { return ""; } }; let over = false, c;
   try { c = spawn(p.cmd, p.args, { ...p.opts, cwd, env: remoteEnv(s), detached: true, stdio: ["ignore", fd, fd], windowsHide: true }); } finally { fs.closeSync(fd); }
   c.on("error", (e) => { over = true; fs.appendFileSync(log, e.message); }); c.on("exit", () => (over = true)); c.unref();
   const asks = () => /not trusted|\[y\/N\]|\(y\/n\)/i.test(text()), url = () => text().match(/https:\/\/claude\.ai\/code[^\s\x1b"')]*/)?.[0] || "";
@@ -2445,6 +2447,7 @@ switch (cmd) {
   case "jobs": await cmdJobs(rest); break;
   case "job": await cmdJob(rest); break;
   case "_run": { let j; try { j = await execJob(rest[0]); } catch (e) { j = jset(rest[0], { state: "failed", code: 1, ended: Date.now(), note: String(e.message || e) }); } process.exit(j.code ?? 1); }
+  case "_keep": keep(rest); break;
   case "_quota": { const s = loadReg().subs.find((x) => x.name === rest[0]), w = s && await agyQuota(s); if (w) { noteUsage(s.name, w, "quota"); limitFromUsage(s.name, w, "quota"); } break; }
   case "_models": await Promise.all(loadReg().subs.filter((x) => rest.includes(x.name)).map((s) => { const b = binFor(s.provider); return !b ? 0 : s.provider === "cursor" ? listCursorModels(b) : s.provider === "gemini" ? geminiWho(b, s.dir, true) : s.provider === "codex" ? codexModels(s, true) : 0; })); break;
   case "status": await cmdStatus(rest); break;
