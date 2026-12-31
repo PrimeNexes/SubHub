@@ -15,7 +15,7 @@ You pay for several AI subscriptions: a second Claude account, a team and a pers
 - parallel side work
 - carrying on after a usage limit
 
-It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon, also with [several PCs](#several-pcs): state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
+It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
 
 ## Install
 
@@ -204,37 +204,37 @@ subhub signin gemini --new
 
 **More than one Antigravity account.** `agy` keeps one sign-in per computer, in the system keyring. A second Google account gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` and makes agy keep that sign-in in a file there instead of the keyring. After the sign-in it checks that the first account's keyring entry is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Models, usage, runs and follow-ups of each account all use its own folder.
 
-## Several PCs
+## From anywhere, and on several PCs
 
-Install SubHub on each PC, then manage all of them from any one:
+Claude Code, Codex, Cursor and Antigravity each have a remote feature: you start and steer an agent on your computer from their app or web page. SubHub turns it on for the account you choose:
 
 ```sh
-subhub pc add laptop me@laptop.local      # once, in a terminal
-subhub pc                                 # every PC: reachable, subs ready, agents, running jobs
-subhub --pc laptop status                 # any subhub command, on that PC
-subhub --pc laptop off claude-2
-subhub --pc laptop ask --in ~/code/app codex-1 default "Run the tests and report"
-subhub --pc all update                    # on every PC, this one too
+subhub remote on claude-1       # or several, or all
+subhub remote                   # which are on, and where to open them
+subhub remote off claude-1
 ```
 
-There's still no server. SSH carries the command, and the SubHub on that PC does the work with its own accounts, settings and jobs. No sign-in is copied between PCs. The Mac app has a menu at the top left that switches the window to another PC.
+Then, on your phone or another PC, open that account's app, pick the computer and ask in plain words: "Which subs are at their limit?", "Turn claude-2 off", "Have codex-1 review ~/code/app". The agent runs on the computer you picked, so it runs `subhub` there.
 
-**What each PC needs:**
+**Several PCs:** install SubHub and run `subhub remote on` on each one. With the same account on each, one app shows them all. One account is enough to manage all of SubHub on a computer, including the other accounts.
 
-1. SubHub, this version or newer.
-2. SSH turned on. macOS: System Settings, General, Sharing, Remote Login. Linux: the `openssh-server` package. Windows: Settings, System, Optional features, [OpenSSH Server](https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse), then start its service.
-3. Your SSH key: `ssh-keygen` if you have none, then `ssh-copy-id me@laptop.local`. For a Windows PC, add the key [by hand](https://learn.microsoft.com/windows-server/administration/openssh/openssh_keymanagement) (an administrator's keys go in another file there). SubHub needs a key because the Mac app and your agents can't type a password.
+| Account | Turns on | Open it at | Needs |
+|---|---|---|---|
+| Claude Code | [Remote Control](https://code.claude.com/docs/en/remote-control) | claude.ai/code, or the Code tab of the Claude app | A Pro, Max, Ultra, Team or Enterprise plan. It asks you once, in a terminal |
+| Codex | [`codex remote-control`](https://learn.chatgpt.com/docs/developer-commands), which OpenAI marks experimental | Remote in the ChatGPT app, with the pairing code SubHub prints | A recent Codex CLI. On a Mac or Windows PC, OpenAI's documented way is the ChatGPT desktop app |
+| Cursor | [My Machines](https://cursor.com/docs/cloud-agent/self-hosted/my-machines) | cursor.com/agents, under "Run in" | `--in <folder>`: a git repository with a remote. It works only for that repository |
+| Antigravity | [Remote Control](https://antigravity.google/docs/remote-control/) | antigravity.google.com, or the Antigravity app | The default sign-in: there is one connection per computer. Not for Gemini Enterprise |
 
-**From anywhere.** At home, the PC's name or address is enough. Away from home, put your PCs on one private network such as [Tailscale](https://tailscale.com) and add them by their name there. Don't open the SSH port to the internet for this: whoever gets in can start agents with full access. From a phone, any SSH app that reaches one of your PCs can run `subhub` there, and through it all the others.
+Ollama has no such feature. Use any other account to reach its computer.
 
 **Good to know:**
-- Each PC has its own list of PCs. Run `subhub pc add` on every one you want to manage the others from.
-- `--pc` comes right after `subhub`. The entries `connect` adds for your agents don't cover it, so they ask you before they use another PC (Cursor's entry covers every command). A sub can't use it at all.
-- `ask` starts in the home folder there, unless `--in` names another. `--brief-file` is read on the PC you're on.
-- Sign-ins there show a link or code to open here. Codex uses its device code, which you may have to allow in ChatGPT's security settings.
-- **Macs** can keep the keychain locked for SSH, and Claude Code, Cursor and Antigravity keep sign-ins in it. In a terminal, SubHub has that Mac ask for its password. Elsewhere, such as in the app, it shows those accounts as last seen with a note, and doesn't use them.
-- **Windows** ends background jobs when the SSH connection closes, so `ask --bg` is refused there. Leave out `--bg`.
-- This has been tried over real SSH between Linux accounts only. macOS and Windows are covered by the automated test, with a stand-in for SSH.
+- Whoever is signed in to that account can start agents on this computer. Turn it on only for accounts that are yours, and use two-step sign-in.
+- The connection runs through the vendor, under its terms. SubHub opens no port and runs no server of its own.
+- The computer has to be on, awake and online. After a restart, turn Claude Code, Codex and Cursor on again; Antigravity starts with your sign-in.
+- Without `--in`, Claude Code starts in `~/.subhub/remote`, which has a short note that tells the agent how to manage SubHub.
+- There is no page that shows all PCs' settings side by side: you ask the agent on each one.
+- A sub can't turn this on. Your agent asks you first (except in Cursor, whose entry covers every `subhub` command).
+- **What has been tested:** turning each one on and off against stand-ins. With the real Claude Code and Codex, only that a refusal is reported properly. A real connection hasn't been tried yet.
 
 ## Settings
 

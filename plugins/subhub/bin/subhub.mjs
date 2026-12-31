@@ -34,17 +34,17 @@
 //   subhub signin claude --new [--email you@x.com] [--sso] | signin codex --new | signin gemini --new
 //   subhub on|off <sub> · subhub set <sub> use_for|model|notes [text] · subhub set order [sub…] · subhub set notes [text]
 //   subhub remove <sub> · subhub config · subhub refresh · subhub version
-//   subhub pc [--json]                 your other PCs: whether each answers, its subs, agents and running jobs
-//   subhub pc add <name> <[user@]host[:port]> · subhub pc remove <name>   reached over SSH, with SubHub installed on both sides
-//   subhub --pc <name|all> <command…>  run any of these commands on that PC (all: on every PC, this one too). For ask, a
-//                                      --brief-file is read here, while --in names a folder there
+//   subhub remote [--json]             which accounts you can reach this computer through, from their own app or web page
+//   subhub remote on <sub…|all> [--in <folder>] · subhub remote off <sub…|all>   turn on that account's own remote feature here (Claude Code
+//                                      Remote Control, Codex remote control, Cursor My Machines, Antigravity Remote Control). An agent you
+//                                      start there runs on this computer, so it can also run subhub for you
+//   subhub remote pair <codex sub>     a new pairing code for the ChatGPT app
 //   subhub ollama [--model M] [task]   a local Ollama model as an agent that can use your other subs
 //
 // ask exit codes: 0 answer · 2 bad sub, model, folder or job, or no brief · 3 loop guard · 4 empty answer · 6 that sub is you
 // 7 not signed in / app not running · 8 turned off · 9 known to be at its usage limit or out of credits (--force tries anyway)
 // 10 signed in as another account · 11 can't continue that job
-// 12 stalled (no activity for SUBHUB_IDLE seconds) · 13 stopped · 14 still running (job wait/result) · 15 can't reach that PC, or SubHub there
-// 124 timeout · 127 CLI missing
+// 12 stalled (no activity for SUBHUB_IDLE seconds) · 13 stopped · 14 still running (job wait/result) · 124 timeout · 127 CLI missing
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -59,8 +59,6 @@ const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
 const IGN = path.join(SH, "ignored"), CACHE = path.join(SH, "cache"), JOBS = path.join(SH, "jobs"), BIN = path.join(SH, "bin");
 const SELF = fileURLToPath(import.meta.url);
-/** How to call this SubHub from where the user is: `subhub`, or `subhub --pc <name>` on another PC. */
-const ME = /^[a-z0-9][\w-]*$/i.test(process.env.SUBHUB_REMOTE || "") ? `subhub --pc ${process.env.SUBHUB_REMOTE}` : "subhub";
 const PROVIDERS = ["claude", "codex", "cursor", "gemini", "ollama"];
 for (const d of [SH, CACHE, JOBS]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 
@@ -146,11 +144,11 @@ function run(cmd, args, { env, input, timeout = 30000, cwd } = {}) {
   return { code: r.status ?? -1, out: r.stdout || "", err: r.stderr || "" };
 }
 /** The same, but others can run meanwhile. It never rejects. */
-function start(cmd, args, { env, timeout = 30000, cwd, detached = false } = {}) {
+function start(cmd, args, { env, timeout = 30000, cwd } = {}) {
   return new Promise((done) => {
     const p = prep(cmd, args), said = { out: "", err: "" }; let c;
     const end = (code) => { clearTimeout(t); done({ code, ...said }); }, stop = () => { killTree(c.pid); c.stdout.destroy(); c.stderr.destroy(); c.unref(); end(-1); }, t = setTimeout(stop, timeout);
-    try { c = spawn(p.cmd, p.args, { ...p.opts, env: env || process.env, cwd, detached, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }); } catch { return end(-1); }
+    try { c = spawn(p.cmd, p.args, { ...p.opts, env: env || process.env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }); } catch { return end(-1); }
     for (const [k, s] of [["out", c.stdout], ["err", c.stderr]]) { s?.setEncoding("utf8"); s?.on("data", (d) => { said[k] += d; if (said[k].length > 64 << 20) stop(); }); }
     c.on("error", () => end(-1)); c.on("close", (code) => end(code ?? -1));
   });
@@ -344,9 +342,6 @@ const changedSignIn = (s) => s.provider === "codex" && s.state.slice(8) === s.em
   ? `ChatGPT workspace changed for ${s.email}` : `signed in as ${s.state.slice(8)} instead of ${s.email}`;
 const sortSubs = (reg) => reg.subs.sort((a, b) => PROVIDERS.indexOf(a.provider) - PROVIDERS.indexOf(b.provider) || (+a.name.split("-").pop()) - (+b.name.split("-").pop()));
 
-/** Over SSH a Mac may keep its keychain locked. An account whose sign-in is in there then looks signed out without being so: it's left as last seen, and not used. */
-const sealed = (s) => !!process.env.SUBHUB_LOCKED && (["claude", "cursor"].includes(s.provider) || (s.provider === "gemini" && !s.dir));
-const SEALED = "this Mac's keychain is locked for SSH, and its sign-in is in there";
 async function refresh() {
   const reg = loadReg(), ign = ignored(), were = reg.subs.map((s) => s.name);
   const accts = real(ACCOUNTS);
@@ -366,7 +361,7 @@ async function refresh() {
     }
   };
   // A CLI takes a second or more to say who is signed in, so all are asked at once. Their answers are used in this order, which decides the names.
-  const asked = [], ask = (p, dirs, who) => { const b = binFor(p); if (b) for (const d of dirs().filter((d) => !sealed({ provider: p, dir: d }))) asked.push((async () => [p, d, await who(b, d)])()); };
+  const asked = [], ask = (p, dirs, who) => { const b = binFor(p); if (b) for (const d of dirs()) asked.push((async () => [p, d, await who(b, d)])()); };
   ask("claude", () => ["", ...claudeDirs()], claudeWho);
   ask("codex", codexDirs, (_, d) => codexWho(d || defaultCodex));
   ask("cursor", () => [""], cursorWho);
@@ -886,10 +881,9 @@ async function checkSubs(names = []) {
   const rows = await Promise.all((names.length ? reg.subs.filter((s) => names.includes(s.name)) : reg.subs).map(async (s) => {
     const row = { name: s.name, provider: s.provider, account: s.email, result: "", reason: "", resets: null, how: "not checked" };
     const skip = (result, reason) => Object.assign(row, { result, reason });
-    if (!isOn(s.name)) return skip("off", `turned off by the user (${ME} on ${s.name})`);
-    if (sealed(s)) return skip("unknown", SEALED);
-    if (s.state === "signedout") return skip("signedout", `signed out (${ME} signin ${s.name})`);
-    if (s.state.startsWith("changed:")) return skip("changed", `${changedSignIn(s)} (${ME} signin ${s.name})`);
+    if (!isOn(s.name)) return skip("off", `turned off by the user (subhub on ${s.name})`);
+    if (s.state === "signedout") return skip("signedout", `signed out (subhub signin ${s.name})`);
+    if (s.state.startsWith("changed:")) return skip("changed", `${changedSignIn(s)} (subhub signin ${s.name})`);
     if (s.state === "stopped") return skip("stopped", "Ollama isn't running (SubHub never starts it)");
     const me = isCaller(s); if (me) return skip("you", `this is you (${me}), not checked`);
     let h = await freeCheck(s), how = "free check";
@@ -1031,7 +1025,6 @@ async function cmdUpdate(args) {
 /** Why a sub can't be used now, or "" when it's ready. */
 function whyNotReady(s, now = Date.now()) {
   if (!isOn(s.name)) return "turned off";
-  if (sealed(s)) return SEALED;
   if (s.state === "signedout") return "signed out";
   if (s.state.startsWith("changed:")) return changedSignIn(s);
   if (s.state === "stopped") return "Ollama isn't running";
@@ -1112,7 +1105,7 @@ async function cmdStatus(args) {
   const agents = HARNESSES.map((h) => ({ ...look(h), last: last[h.id] || null }));
   const now = Date.now(), host = reg.subs.find((s) => isCaller(s)), tap = statusTapState();
   if (args.includes("--json")) {
-    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name), use_for: pref(s.name, "use_for"), use_for_default: USE_FOR[s.provider], model: pref(s.name, "model"), notes: pref(s.name, "notes"),
+    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name), use_for: pref(s.name, "use_for"), use_for_default: USE_FOR[s.provider], model: pref(s.name, "model"), notes: pref(s.name, "notes"), remote: remoteLook(s),
       health: { state: hh.state, reason: hh.reason || "", checked: hh.checked || null, resets: hh.resets || null, via: s.health?.via || null, usable: usable(hh) },
       usage: u ? { windows: u.wins.map((w) => ({ id: w.id, label: w.label, group: w.group, used: w.used, resets: w.resets })), left: u.left, seen: u.seen || null, via: u.via || null, text: usageText(u, now) } : null }; }),
       agents, found: f, advice: hostAdvice(host, now), statusline: { wanted: tracking(), ...tap }, order: inOrder(reg, now).map((s) => s.name), ordered: !!cfg().order?.length, notes: typeof cfg().notes === "string" ? cfg().notes : "" }));
@@ -1123,7 +1116,7 @@ async function cmdStatus(args) {
   const w1 = Math.max(0, ...reg.subs.map((s) => s.email.length)), w2 = Math.max(0, ...reg.subs.map((s) => s.label.length));
   for (const s of reg.subs) {
     const hh = healthOf(s), seen = hh.checked ? ` (seen ${ago(Date.now() - hh.checked)} ago)` : "", why = whyNotReady(s, now);
-    const fix = !isOn(s.name) ? `${ME} on ${s.name}` : !sealed(s) && (s.state === "signedout" || s.state.startsWith("changed:")) ? `${ME} signin ${s.name}` : "";
+    const fix = !isOn(s.name) ? `subhub on ${s.name}` : s.state === "signedout" || s.state.startsWith("changed:") ? `subhub signin ${s.name}` : "";
     const color = !why ? GREEN : !isOn(s.name) || s.state === "stopped" ? DIM : usable(hh) ? RED : HEALTH_INK[hh.state];
     console.log(`  ${paint(BOLD, s.name.padEnd(10))} ${s.email.padEnd(w1)}  ${paint(DIM, s.label.padEnd(w2))}  ${paint(color, why || (hh.state === "unknown" && !hh.reason ? "signed in, not checked yet" : healthLine(hh) + seen))}${fix ? ` (${fix})` : ""}`);
     const u = usageOf(s.name, now); if (u?.wins.length && ink()) for (const l of usageBars(u, now)) console.log(`  ${"".padEnd(10)} ${l}`);
@@ -1145,10 +1138,9 @@ const CALLER_VARS = ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE", "CLAUD
   "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
   "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH", "CLAUDE_CODE_SDK_HAS_SESSIONS_OAUTH_REFRESH", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
-  "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_CREDS_FILE", "CURSOR_AGENT", "ANTIGRAVITY_AGENT", "SUBHUB_CALLER"];
+  "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_CREDS_FILE", "CURSOR_AGENT", "ANTIGRAVITY_AGENT"];
 /** Whether a sub is the account the calling session runs as (from that session's environment): why, or "". */
 function isCaller(s, env = process.env, inClaude = !!env.CLAUDECODE) {
-  if (env.SUBHUB_CALLER) { let c; try { c = JSON.parse(env.SUBHUB_CALLER); } catch {} if (c?.provider === s.provider && sameAccount(s, c)) return "the account you're running as on the other PC"; }
   if (s.provider === "codex" && !inClaude && (env.CODEX_THREAD_ID || env.CODEX_SESSION_ID)) {
     const home = env.CODEX_HOME || defaultCodex;
     if (real(home) === real(s.dir || defaultCodex) || sameAccount(s, codexWho(home))) return "the Codex account you're running as";
@@ -1209,7 +1201,6 @@ async function cmdAsk(argv) {
   cfg(true); const args = [...argv], opt = {};
   for (const f of ["--in", "--brief-file", "--continue", "--model"]) { const i = args.indexOf(f); if (i >= 0) { opt[f] = args[i + 1]; args.splice(i, 2); } }
   const bg = args.indexOf("--bg"); if (bg >= 0) args.splice(bg, 1);
-  if (bg >= 0 && WIN && process.env.SUBHUB_REMOTE) die(2, "Windows ends a background job when the SSH connection closes. Nothing was started. Leave out --bg.");
   const fi = args.indexOf("--force"), force = fi >= 0; if (force) args.splice(fi, 1);
   let parent = null, name, model, task;
   if (opt["--continue"]) {
@@ -1248,9 +1239,8 @@ async function cmdAsk(argv) {
   if (s?.state !== "ok") { reg = await refresh(); s = reg.subs.find((x) => x.name === name); }   // never refuse on an old look: the user may just have signed in, or started Ollama
   if (!s) die(2, `unknown sub '${name}'. subhub list shows them.`);
   if (!isOn(name)) die(8, `${name} is turned off.`);
-  if (sealed(s)) die(7, `${name} can't run: ${SEALED}. Run the command from a terminal without a brief on stdin, so that Mac can ask for its password, or start the task on that Mac.`);
-  if (s.state === "signedout") die(7, `${name} is signed out. Sign it in with: ${ME} signin ${name}`);
-  if (s.state.startsWith("changed:")) die(10, `${name} — ${changedSignIn(s)}. Sign in again with ${ME} signin ${name}.`);
+  if (s.state === "signedout") die(7, `${name} is signed out. Sign it in with: subhub signin ${name}`);
+  if (s.state.startsWith("changed:")) die(10, `${name} — ${changedSignIn(s)}. Sign in again with subhub signin ${name}.`);
   if (s.state === "stopped") die(7, "Ollama isn't running. Start it yourself; SubHub never starts it.");
   const h = healthOf(s);
   if (blocked(h) && !force) die(9, `${name} is ${healthLine(h)} (seen ${ago(Date.now() - h.checked)} ago). Don't retry it: pick another sub. To try it anyway: subhub ask --force …`);
@@ -1283,11 +1273,11 @@ async function cmdAsk(argv) {
     if (isShim(bin) && cwd.startsWith("\\\\")) die(2, `${name}'s command can't work in a network folder (${cwd}). Give the folder a drive letter first.`);
     const me = isCaller(s); if (me) die(6, `${name} is ${me}. Pick another sub.`);
     if (s.provider === "claude") {
-      const w = await claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: ${ME} signin ${name}`); }
+      const w = await claudeWho(bin, s.dir); if (!w || `${w.email}|${w.org}` !== `${s.email}|${s.org}`) { notSignedIn(name, w); die(10, `${name} isn't signed in as ${s.email} any more. Sign it in again: subhub signin ${name}`); }
       env = envFor("claude", s.dir, env); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN;
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";   // documented: no background commands or agents for a headless sub
     } else if (s.provider === "codex") {
-      const w = codexWho(s.dir || defaultCodex); if (!sameAccount(s, w)) { notSignedIn(name, w); die(10, `${name}'s Codex sign-in changed. Sign in again with: ${ME} signin ${name}`); }
+      const w = codexWho(s.dir || defaultCodex); if (!sameAccount(s, w)) { notSignedIn(name, w); die(10, `${name}'s Codex sign-in changed. Sign in again with: subhub signin ${name}`); }
       env = envFor("codex", s.dir, env);
     }
     else if (s.provider === "gemini") { env = envFor("gemini", s.dir, env); if (s.dir) job.dir = s.dir; }   // a folder account: its own folder and file-based sign-in
@@ -1301,10 +1291,10 @@ async function cmdAsk(argv) {
   fs.writeFileSync(jf(job.id, "brief.txt"), brief); writeJSON(jf(job.id), job); held = "";
   if (job.bg) {   // a detached runner (this file again) does the work and outlives the caller
     spawn(process.execPath, [SELF, "_run", job.id], { cwd, env, detached: true, stdio: "ignore", windowsHide: true }).unref();
-    console.log(`SubHub: started job ${job.id} (${name}, model ${job.model}) in ${cwd}.${process.stdout.isTTY ? `\nCollect it: ${ME} job wait ${job.id} · progress: ${ME} job ${job.id} · stop: ${ME} job stop ${job.id}` : ""}`);
+    console.log(`SubHub: started job ${job.id} (${name}, model ${job.model}) in ${cwd}.${process.stdout.isTTY ? `\nCollect it: subhub job wait ${job.id} · progress: subhub job ${job.id} · stop: subhub job stop ${job.id}` : ""}`);
     process.exit(0);
   }
-  process.stderr.write(`SubHub: job ${job.id} (progress: ${ME} job ${job.id})\n`);
+  process.stderr.write(`SubHub: job ${job.id} (progress: subhub job ${job.id})\n`);
   for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
   Object.assign(process.env, env);
   finish(await execJob(job.id));
@@ -1382,7 +1372,7 @@ function progressLog(id, show = false) {
 }
 function failNote(j) {
   const s = loadReg().subs.find((x) => x.name === j.sub), h = healthOf(s), out = h.checked >= j.started && ["limit", "nocredits", "noauth"].includes(h.state);   // what this run found out
-  const w = whyNot(j), how = out ? `${j.sub} is ${HEALTH_WORDS[h.state]}${h.resets ? ` until ${when(h.resets)}` : ""}: use another sub (subhub ask auto …).${w || h.state === "noauth" ? "" : ` Later it can go on: ${ME} ask --continue ${j.id}`}` : w ? `It can't be continued: ${w}.` : `Continue it: ${ME} ask --continue ${j.id} "<what to do next>"`;
+  const w = whyNot(j), how = out ? `${j.sub} is ${HEALTH_WORDS[h.state]}${h.resets ? ` until ${when(h.resets)}` : ""}: use another sub (subhub ask auto …).${w || h.state === "noauth" ? "" : ` Later it can go on: subhub ask --continue ${j.id}`}` : w ? `It can't be continued: ${w}.` : `Continue it: subhub ask --continue ${j.id} "<what to do next>"`;
   const head = j.state === "timeout" ? `${j.sub} timed out after ${j.timeout} seconds (exit ${j.code})` : j.state === "stalled" ? `${j.sub} showed no activity for ${j.idle} seconds and was stopped as stalled (exit ${j.code})`
     : j.state === "stopped" ? `${j.sub} was stopped (exit ${j.code})` : j.state === "interrupted" ? `${j.sub} was interrupted` : `${j.sub} failed (exit ${j.code})`;
   const tail = jtext(j.id, "progress.log").trim().split("\n").slice(-5).join("\n");
@@ -1394,8 +1384,8 @@ function describe(j, n = 5, waited = false) {
     `Started ${new Date(j.started).toLocaleString()} · ${j.state === "running" ? "running for" : "ran for"} ${ago((j.ended || now) - j.started)} · last activity ${ago(now - (j.active || j.started))} ago`];
   if (j.parent) out.push(`Follow-up to job ${j.parent}.`);
   if (j.note) out.push(j.note);
-  if (j.state === "running") out.push(waited ? "Still running: run the same command again." : `Wait: ${ME} job wait ${j.id} · stop: ${ME} job stop ${j.id} · ${j.session || j.provider === "ollama" ? "can be continued once it ends" : "no session id yet"}`);
-  else out.push(`Answer: ${ME} job result ${j.id} · ${w ? `can't be continued: ${w}` : `continue: ${ME} ask --continue ${j.id} "<follow-up>"`}`);
+  if (j.state === "running") out.push(waited ? "Still running: run the same command again." : `Wait: subhub job wait ${j.id} · stop: subhub job stop ${j.id} · ${j.session || j.provider === "ollama" ? "can be continued once it ends" : "no session id yet"}`);
+  else out.push(`Answer: subhub job result ${j.id} · ${w ? `can't be continued: ${w}` : `continue: subhub ask --continue ${j.id} "<follow-up>"`}`);
   out.push(prog.length ? "Last progress:" : "No progress yet.", ...prog.slice(-n).map((l) => "  " + l));
   return out.join("\n");
 }
@@ -1619,7 +1609,7 @@ async function stopJob(j) {
   for (let i = 0; i < 40 && j.state === "running"; i++) { await sleep(250); j = jget(id); }
   if (j.state === "running") { killTree(j.child, "SIGKILL"); killTree(j.pid, "SIGKILL"); j = jset(id, { state: "stopped", code: 13, ended: Date.now(), child: null }); }
   const w = whyNot(j);
-  return `Stopped job ${id}. ${w ? `It can't be continued: ${w}.` : `Continue it: ${ME} ask --continue ${id} "<what to do next>"`}`;
+  return `Stopped job ${id}. ${w ? `It can't be continued: ${w}.` : `Continue it: subhub ask --continue ${id} "<what to do next>"`}`;
 }
 
 // ---------------------------------------------------------------- Ollama: its HTTP API, every feature the model reports
@@ -2163,15 +2153,14 @@ async function cmdInstall({ want = [], check = false } = {}) {
   if (!onPath && ourLink()) console.log(`\nTo type just subhub, run this once, then open a new terminal:\n  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/${/zsh/.test(process.env.SHELL || "") ? (MAC ? ".zprofile" : ".zshrc") : MAC ? ".bash_profile" : ".bashrc"}`);
 }
 /** Takes SubHub out of every harness and off PATH. The sign-ins, settings and jobs in ~/.subhub stay: only the user deletes those. */
-function cmdUninstall() {
+async function cmdUninstall() {
+  for (const n of Object.keys(loadRemote())) await remoteOff(loadReg().subs.find((s) => s.name === n) || { name: n, dir: "" });
   disconnectAll(); migrate(); statusTap(false); const c = readJSON(CFG); if (c?.statusline) { delete c.statusline; writeJSON(CFG, c); }
   if (WIN) { if (!userPath(false)) console.log(`  SubHub couldn't take its folder off your user PATH. Remove it yourself: ${BIN}`); }
   else if (ourLink()) fs.rmSync(LINK, { force: true });
   for (const d of [BIN, KEPT, CACHE, path.join(SH, "src")]) fs.rmSync(d, { recursive: true, force: true });
   console.log(`SubHub is uninstalled. Your settings, job history and the accounts you signed in through SubHub are still in ${tilde(SH)}: delete that folder to remove them too.`);
 }
-/** Codex's sign-in page answers to the computer Codex runs on. From another PC only its device code works. */
-const codexLogin = (bin) => (process.env.SUBHUB_REMOTE && /--device-auth/.test(run(bin, ["login", "--help"]).out) ? ["login", "--device-auth"] : ["login"]);
 async function cmdSignin(args) {
   const inherit = (bin, a, env) => spawnSync(prep(bin, a).cmd, prep(bin, a).args, { ...prep(bin, a).opts, env, stdio: "inherit" });
   if (args[0] === "claude" && args[1] === "--new") {
@@ -2193,7 +2182,7 @@ async function cmdSignin(args) {
     fs.mkdirSync(dir, { mode: 0o700 });
     fs.writeFileSync(path.join(dir, "config.toml"), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
     console.log(`Choose a new ChatGPT account in the browser. Codex will save its sign-in in ${dir}.`);
-    const result = inherit(bin, codexLogin(bin), envFor("codex", dir));
+    const result = inherit(bin, ["login"], envFor("codex", dir));
     const who = codexWho(dir);
     if (result.status !== 0 || !who) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -2223,7 +2212,7 @@ async function cmdSignin(args) {
   if (s.provider === "gemini" && s.dir) { await agySignin(b, s.dir, s.name, loadReg(), s.email); if (!process.exitCode) anew(); return; }
   if (s.provider === "ollama") { console.log("Ollama has no sign-in (cloud models: run `ollama signin`)."); return; }
   console.log(`Sign in as ${s.email}.`);
-  const r = s.provider === "claude" ? inherit(b, ["auth", "login", "--email", s.email], envFor("claude", s.dir)) : s.provider === "codex" ? inherit(b, codexLogin(b), envFor("codex", s.dir)) : inherit(b, s.provider === "cursor" ? ["login"] : []);
+  const r = s.provider === "claude" ? inherit(b, ["auth", "login", "--email", s.email], envFor("claude", s.dir)) : s.provider === "codex" ? inherit(b, ["login"], envFor("codex", s.dir)) : inherit(b, s.provider === "cursor" ? ["login"] : []);
   if (s.provider === "codex") fs.rmSync(codexModelsFile(s.name), { force: true });   // another account may have other models
   if (r.status === 0) anew(); else process.exitCode = 1;
   await refresh();
@@ -2260,8 +2249,9 @@ async function agySignin(bin, dir, name, reg, expect = "") {
   if (mine?.state === "ok") console.log(`\n${mine.name}: ${mine.email}. Test it with: subhub check ${mine.name}`);
   else if (!problems.length) console.log(`\n${name} isn't signed in yet. Run this again to finish.`);
 }
-function cmdRemove(name) {
+async function cmdRemove(name) {
   const reg = loadReg(), s = reg.subs.find((x) => x.name === name) || die(2, `unknown sub '${name}'.`);
+  if (loadRemote()[name]) await remoteOff(s);
   fs.appendFileSync(IGN, `${s.provider}:${s.dir}\n`); reg.subs = reg.subs.filter((x) => x !== s); saveReg(reg); syncAgents();
   console.log(`Removed ${name}. Its sign-in stays; SubHub won't add it back. Undo: delete that line from ${IGN}.`);
 }
@@ -2288,6 +2278,132 @@ async function cmdOnOff(on, name) {
   for (const m of await Promise.all(running.map(stopJob))) console.log(m);
 }
 
+// ---------------------------------------------------------------- remote: this computer, reached through an account's own remote feature
+// Each vendor has one: a program on this computer calls out to the vendor, and the user starts and steers agents here from that vendor's app or
+// web page, with their own sign-in. SubHub only turns it on and off for the account they pick. It opens no port and sees none of the traffic.
+// claude   `claude remote-control`: a server that has to keep running  (code.claude.com/docs/en/remote-control)
+// codex    `codex remote-control start|stop|pair`: a daemon of its own for each CODEX_HOME, experimental  (learn.chatgpt.com/docs/developer-commands)
+// cursor   `cursor-agent worker start`: has to keep running, and serves git repositories that have a remote  (cursor.com/docs/cloud-agent/self-hosted/my-machines)
+// gemini   `agy remote-control start|stop`: one daemon per computer, for the default sign-in  (antigravity.google/docs/remote-control)
+// ~/.subhub/remote.json: { "<sub>": { started, folder, pid, born, url } }; pid and born only where SubHub itself keeps the program running.
+const REMOTE = path.join(SH, "remote.json"), DESK = path.join(SH, "remote"), loadRemote = () => readJSON(REMOTE) || {};
+const noteRemote = (name, rec) => alone(() => { const all = loadRemote(); if (rec) all[name] = rec; else delete all[name]; writeJSON(REMOTE, all, 0o600); });
+const REACH = {
+  claude: { what: "Claude Code Remote Control", where: "claude.ai/code, or the Code tab of the Claude app" },
+  codex: { what: "Codex remote control", where: "Remote in the ChatGPT app" },
+  cursor: { what: "Cursor My Machines", where: 'cursor.com/agents: pick this computer under "Run in"' },
+  gemini: { what: "Antigravity Remote Control", where: "antigravity.google.com, or the Antigravity app" },
+};
+const remoteLog = (name) => path.join(CACHE, `remote-${name}.log`), remoteName = (s) => `${os.hostname().replace(/\.local$/, "").replace(/[^\w.-]+/g, "-")}-${s.name}`;
+/** When a process began, in milliseconds, or 0. Process ids are used again, after a restart above all: a pid alone doesn't prove that a program is still ours to stop. */
+function born(pid) {
+  if (!alive(pid)) return 0;
+  if (WIN) return +run("powershell", ["-NoProfile", "-Command", `[DateTimeOffset]::new((Get-Process -Id ${+pid}).StartTime).ToUnixTimeMilliseconds()`]).out.trim() || 0;
+  return Date.parse(run("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).out.trim() + " UTC") || 0;
+}
+const ourPid = (r) => !!r?.pid && !!r.born && Math.abs(born(r.pid) - r.born) < 3000;
+/** Why an account can't be used for this, or "". */
+const noRemote = (s) => (!REACH[s.provider] ? "Ollama has no remote feature" : s.provider === "gemini" && s.dir ? "Antigravity has one remote connection per computer, for its default sign-in" : "");
+/** state: on, off, stopped (it was on, but its program ended, for example with a restart) or none. */
+function remoteLook(s) {
+  const r = loadRemote()[s.name], why = noRemote(s);
+  const since = r && !r.pid && s.provider === "codex" && r.started < Date.now() - os.uptime() * 1000;   // Codex's daemon doesn't come back after a restart; Antigravity's does
+  return { state: why ? "none" : !r ? "off" : r.pid ? (ourPid(r) ? "on" : "stopped") : !since ? "on" : "stopped", why, what: REACH[s.provider]?.what || "", where: r?.url || REACH[s.provider]?.where || "", folder: r?.folder || "" };
+}
+/** The account's own sign-in, and nothing of the agent that may have run this command. */
+function remoteEnv(s) {
+  const env = envFor(s.provider, s.dir); for (const v of [...CALLER_VARS, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) delete env[v];
+  if (s.dir && s.provider === "claude") env.CLAUDE_CONFIG_DIR = s.dir; return env;
+}
+/** The folder an agent starts in when the user names none: it tells the agent that the user is here to manage SubHub. */
+function desk() {
+  fs.mkdirSync(DESK, { recursive: true });
+  const put = (f, t) => { const p = path.join(DESK, f); if (!pexist(p)) fs.writeFileSync(p, t); };
+  put("AGENTS.md", `# Managing SubHub on this computer
+
+The user reached this computer from another device to manage SubHub, which lends their other AI subscriptions ("subs") to the agents here.
+Run \`subhub\` for them (${launcher()} if it isn't found). \`subhub help\` lists every command.
+
+- \`subhub status\`: the accounts, whether they work, their limits, and the connected agents
+- \`subhub on <sub>\`, \`subhub off <sub>\`, \`subhub set …\`: which accounts agents use, for what, and in which order
+- \`subhub connect <agent>\`, \`subhub disconnect <agent>\`
+- \`subhub jobs\`, \`subhub job <id>\`, \`subhub job stop <id>\`; \`subhub ask --in <folder> <sub|auto> default "<brief>"\` starts one
+- \`subhub check\` and \`subhub update\` only when they ask: the first can use a little of an account, the second installs software
+
+Sign-ins open a browser on this computer, so they need the user here. \`subhub remote off\` can end this very connection: say so and ask first.
+`);
+  put("CLAUDE.md", "@AGENTS.md\n"); return DESK;
+}
+const saidLast = (t) => clip(t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim().split("\n").filter((l) => l.trim() && !/^(WARNING:|\{)/.test(l)).pop() || "it gave no reason", 220);
+/** Starts a program that has to keep running, and watches its first seconds. → { pid, born, url } or { problem, ask } (ask: it wants the user's answer first). */
+async function keepRunning(s, bin, args, cwd) {
+  const log = remoteLog(s.name), fd = fs.openSync(log, "w", 0o600), p = prep(bin, args), text = () => { try { return read(log); } catch { return ""; } }; let over = false, c;
+  try { c = spawn(p.cmd, p.args, { ...p.opts, cwd, env: remoteEnv(s), detached: true, stdio: ["ignore", fd, fd], windowsHide: true }); } finally { fs.closeSync(fd); }
+  c.on("error", (e) => { over = true; fs.appendFileSync(log, e.message); }); c.on("exit", () => (over = true)); c.unref();
+  const asks = () => /not trusted|\[y\/N\]|\(y\/n\)/i.test(text()), url = () => text().match(/https:\/\/claude\.ai\/code[^\s\x1b"')]*/)?.[0] || "";
+  for (let i = 0; i < 40 && !over && !asks() && !(i > 7 && url()); i++) await sleep(250);   // ten seconds: a refused sign-in or folder ends it sooner
+  if (asks()) { if (!over) killTree(c.pid, "SIGKILL"); return { ask: true, problem: "it has to ask you something first" }; }
+  if (over) return { problem: saidLast(text()) };
+  return { pid: c.pid, born: born(c.pid), ...(url() ? { url: url() } : {}) };
+}
+async function remoteOn(s, folder) {
+  const say = (t) => console.log(`  ${s.name}: ${t}`), fail = (t) => { process.exitCode = 1; say(`not on. ${t}`); };
+  const why = noRemote(s); if (why) return fail(`${why}.`);
+  if (s.state !== "ok") return fail(`It's signed out. Sign in first: subhub signin ${s.name}`);
+  const bin = binFor(s.provider); if (!bin) return fail(`Its command, ${BINARY[s.provider]}, isn't found.`);
+  if (remoteLook(s).state === "on" && !["codex", "gemini"].includes(s.provider)) { const r = loadRemote()[s.name]; return say(`already on, in ${tilde(r.folder)}. Open ${r.url || REACH[s.provider].where}`); }
+  const env = remoteEnv(s), name = remoteName(s), cwd = folder || desk(), rec = { started: Date.now(), folder: cwd }, on = (more = "") => say(`on, as ${name}. Open ${rec.url || REACH[s.provider].where}${more}`);
+  if (s.provider === "codex" || s.provider === "gemini") {   // these keep their own daemon
+    if (run(bin, ["remote-control", "--help"], { env }).code !== 0) return fail(`This version of ${BINARY[s.provider]} has no remote control. Update it: subhub update ${s.provider}`);
+    const r = await start(bin, ["remote-control", "start", ...(s.provider === "gemini" ? ["--name", name] : [])], { env, timeout: 180000 });
+    if (r.code !== 0) { if (s.provider === "codex") await start(bin, ["remote-control", "stop"], { env }); return fail(`${REACH[s.provider].what} said: ${saidLast(r.err.trim() ? r.err : r.out)}`); }
+    rec.folder = ""; noteRemote(s.name, rec); on(); if (s.provider === "codex") await remotePair(s); return;
+  }
+  if (s.provider === "cursor" && (!folder || run("git", ["remote"], { cwd }).out.trim() === "")) return fail(`Cursor reaches this computer only through a git repository that has a remote. Name one: subhub remote on ${s.name} --in <folder>`);
+  const args = s.provider === "claude" ? ["remote-control", "--name", name] : ["worker", "start", "--name", name, "--worker-dir", cwd];
+  let r = await keepRunning(s, bin, args, cwd);
+  if (r.ask && s.provider === "claude") {
+    if (!tty.isatty(0) || !tty.isatty(1)) return fail(`Claude Code asks you once to allow this. Run it in a terminal: subhub remote on ${s.name}${folder ? ` --in "${folder}"` : ""}`);
+    console.log(`Claude Code asks you once to allow this, for ${tilde(cwd)}. Answer it. When it shows that it's connected, press Ctrl+C: SubHub then keeps it running on its own.\n`);
+    const p = prep(bin, args), ignore = () => {}; process.on("SIGINT", ignore); spawnSync(p.cmd, p.args, { ...p.opts, cwd, env, stdio: "inherit" }); process.off("SIGINT", ignore); console.log("");
+    r = await keepRunning(s, bin, args, cwd);
+  }
+  if (r.problem) return fail(`${REACH[s.provider].what} said: ${r.problem}${/[.?!…]$/.test(r.problem) ? "" : "."} All it said: ${tilde(remoteLog(s.name))}`);
+  noteRemote(s.name, Object.assign(rec, r)); on(`. It works in ${tilde(cwd)}, until this computer restarts`);
+}
+async function remotePair(s) {
+  const r = await start(binFor("codex") || die(127, "Codex CLI isn't installed."), ["remote-control", "pair", "--json"], { env: remoteEnv(s), timeout: 60000 }), all = r.out.split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  let j = all.find((x) => x?.manualPairingCode); if (!j) try { j = JSON.parse(r.out.slice(r.out.indexOf("{"))); } catch {}
+  if (r.code === 0 && j?.manualPairingCode) console.log(`  ${s.name}: pairing code ${j.manualPairingCode}. In the ChatGPT app, open Remote and enter it by hand. It works for a short time; a new one: subhub remote pair ${s.name}`);
+  else { process.exitCode = 1; console.log(`  ${s.name}: no pairing code. Codex said: ${saidLast(r.err.trim() ? r.err : r.out)}`); }
+}
+async function remoteOff(s) {
+  const r = loadRemote()[s.name], say = (t) => console.log(`  ${s.name}: ${t}`); if (!r) return say("already off");
+  if (r.pid) {
+    if (ourPid(r)) { killTree(r.pid); for (let i = 0; i < 24 && alive(r.pid); i++) await sleep(250); if (alive(r.pid)) killTree(r.pid, "SIGKILL"); }
+  } else {
+    const p = s.provider || s.name.replace(/-\d+$/, ""), bin = binFor(p), x = bin && await start(bin, ["remote-control", "stop"], { env: remoteEnv({ provider: p, dir: s.dir }), timeout: 60000 });
+    if (x && x.code !== 0) { process.exitCode = 1; return say(`still on. ${REACH[p].what} said: ${saidLast(x.err.trim() ? x.err : x.out)}`); }
+  }
+  noteRemote(s.name, null); say("off");
+}
+async function cmdRemote(args) {
+  if ((+process.env.SUBHUB_DEPTH || 0) > 0) die(3, "loop guard: a sub can't open this computer to other devices.");
+  const i = args.indexOf("--in"), rest = [...args]; let folder = ""; if (i >= 0) { folder = path.resolve(expand(args[i + 1] || "")); if (!args[i + 1] || !isDir(folder)) die(2, `can't open the folder '${args[i + 1] || ""}'.`); rest.splice(i, 2); }
+  const [verb, ...names] = rest.filter((a) => !a.startsWith("--")), reg = await fresh(false);
+  if (!verb) {
+    const rows = reg.subs.map((s) => ({ name: s.name, account: s.email, ...remoteLook(s) }));
+    if (args.includes("--json")) { console.log(JSON.stringify(rows)); return; }
+    for (const r of rows) console.log(`${paint(BOLD, r.name.padEnd(10))} ${r.state === "on" ? `${paint(GREEN, "on")}, ${r.where}${r.folder ? ` (in ${tilde(r.folder)})` : ""}` : r.state === "stopped" ? `${paint(YELLOW, "stopped")}, turn it on again: subhub remote on ${r.name}${r.folder && r.folder !== DESK ? ` --in "${r.folder}"` : ""}` : r.state === "none" ? paint(DIM, `not possible: ${r.why}`) : `off (subhub remote on ${r.name})`}`);
+    if (!rows.length) console.log("No accounts yet. subhub status shows more."); return;
+  }
+  if (!["on", "off", "pair"].includes(verb)) die(2, "use: subhub remote, subhub remote on <sub…|all> [--in <folder>], subhub remote off <sub…|all>, or subhub remote pair <codex sub>.");
+  if (!names.length) die(2, `name the account, for example: subhub remote ${verb} ${reg.subs.find((s) => !noRemote(s))?.name || "claude-1"}${verb === "pair" ? "" : " (or all)"}`);
+  const known = loadRemote(), subs = names.includes("all") && verb !== "pair" ? reg.subs.filter((s) => (verb === "off" ? known[s.name] : isOn(s.name) && !noRemote(s) && (s.provider !== "cursor" || folder))) : names.map((n) => reg.subs.find((s) => s.name === n) || die(2, `unknown sub '${n}'. subhub status shows them.`));
+  if (!subs.length) console.log(verb === "off" ? "Nothing is on." : "No account here can do this.");
+  for (const s of subs) if (verb === "on") await remoteOn(s, folder); else if (verb === "off") await remoteOff(s); else if (s.provider !== "codex") die(2, `only Codex needs a pairing code. ${s.name}: subhub remote on ${s.name}`); else await remotePair(s);
+}
+
 // ---------------------------------------------------------------- engine copies: `subhub` on PATH (~/.subhub/bin) and the plugin copies agents load
 /** The VERSION in an engine file (read from its first 16 KB), or null. */
 function versionIn(file) {
@@ -2311,116 +2427,6 @@ function engines() {
   return { running: VERSION, path: SELF, installed, copies, drift };
 }
 
-// ---------------------------------------------------------------- other PCs: any subhub command, on another of your computers
-// There is no server: SSH carries the command, checks who you are and encrypts it, and the SubHub on that PC does the work with its
-// own accounts, settings and jobs. ~/.subhub/pcs.json: { "<name>": { host, port, via, os } }. The command travels as one base64 word,
-// because the shell at the other end can be sh, zsh, fish, cmd.exe or PowerShell, and each has quoting of its own.
-const PCS = path.join(SH, "pcs.json"), loadPcs = () => readJSON(PCS) || {};
-/** Ways to start SubHub there, from the home folder, where SSH begins. The first works in every shell; the second finds node when SSH's short PATH doesn't have it. */
-const VIA = ["node .subhub/bin/subhub.mjs", ".subhub/bin/subhub"];
-const atTerminal = () => tty.isatty(0) && tty.isatty(1);
-/** A sub must not get out of its loop guard, or onto another PC, through SSH: that PC wouldn't know a sub is asking. */
-const noSubs = () => (+process.env.SUBHUB_DEPTH || 0) > 0 && die(3, "loop guard: a sub can't use your other PCs.");
-const pcNamed = (name) => { const all = loadPcs(); return Object.hasOwn(all, name) ? { name, ...all[name] } : die(2, `unknown PC '${name || ""}'. ${Object.keys(all).length ? `You have: ${Object.keys(all).join(", ")}` : "You have none yet"}. Add one: subhub pc add <name> <user@host>`); };
-/** Runs subhub on a PC. show: straight to this terminal, else what it said is returned. input: text for its stdin; stdin: hand over ours. Never rejects. */
-function onPc(pc, args, { show = false, terminal = false, input, stdin = false, timeout = 0, via = pc.via || VIA[0] } = {}) {
-  const ssh = which("ssh") || die(127, "ssh isn't installed on this computer."), me = loadReg().subs.find((s) => isCaller(s));
-  const word = Buffer.from(JSON.stringify({ args, pc: pc.name, caller: me ? { provider: me.provider, email: me.email, org: me.org } : null })).toString("base64url");
-  if (word.length > 7500) die(2, "that is too long for a command on another PC. Give the brief on stdin or with --brief-file.");   // cmd.exe stops at 8191 characters
-  const p = prep(ssh, [...(terminal ? ["-t"] : ["-T", "-o", "BatchMode=yes"]), "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", ...(pc.port ? ["-p", String(pc.port)] : []), pc.host, `${via} _remote ${word}`]);
-  return new Promise((done) => {
-    let t, c; const said = { out: "", err: "" }, end = (code) => { clearTimeout(t); done({ code, ...said }); };
-    try { c = spawn(p.cmd, p.args, { ...p.opts, windowsHide: true, stdio: [input !== undefined ? "pipe" : terminal || stdin ? "inherit" : "ignore", show ? "inherit" : "pipe", show ? "inherit" : "pipe"] }); } catch (e) { said.err = String(e.message); return end(255); }
-    if (timeout) t = setTimeout(() => { killTree(c.pid); said.err ||= "it gave no answer in time"; end(255); }, timeout);
-    for (const k of ["out", "err"]) { const s = k === "out" ? c.stdout : c.stderr; s?.setEncoding("utf8"); s?.on("data", (d) => (said[k] += d)); }
-    if (input !== undefined) { c.stdin.on("error", () => {}); c.stdin.end(input); }
-    c.on("error", (e) => { said.err ||= e.message; end(255); }); c.on("close", (code) => end(code ?? 1));
-  });
-}
-const INSTALL_THERE = "Install or update SubHub on that PC: https://github.com/PrimeNexes/SubHub#install";
-/** Why a PC gave no answer of SubHub's, in one line. */
-function pcTrouble(r) {
-  const last = clip(r.err.trim().split("\n").filter((l) => !/^(\*\*|Warning: Permanently added|Connection to .* closed)/.test(l)).pop() || "", 160);
-  if (/unknown command '_remote'/.test(r.err)) return `its SubHub is too old for this. ${INSTALL_THERE}`;
-  if (r.code !== 255) return `SSH works, but SubHub didn't answer there${last ? ` (${last})` : ""}. ${INSTALL_THERE}`;
-  if (/Permission denied|Too many authentication/i.test(last)) return `SSH refused the sign-in (${last}). Set up an SSH key for it`;
-  if (/Host key verification failed/i.test(r.err)) return "SSH doesn't know that PC's key, or the key changed. Connect once with ssh in a terminal and check it";
-  return `can't be reached (${last || "no reason given"}). Check that it is on, awake and on the same network`;
-}
-/** The JSON in what a PC said: its shell profile may print lines of its own first. */
-const jsonIn = (text) => { for (const l of text.trim().split("\n").reverse()) if (/^\s*[[{]/.test(l)) try { return JSON.parse(l); } catch {} return null; };
-/** What `subhub pc` shows of one computer. Nothing is asked of the accounts, so it's quick. */
-function summary() {
-  const reg = loadReg(), run = Object.values(runningJobs()).reduce((a, b) => a + b, 0);
-  return { version: VERSION, computer: os.hostname(), os: process.platform, subs: reg.subs.length, ready: reg.subs.filter((s) => isOn(s.name) && !whyNotReady(s)).length, agents: HARNESSES.filter((h) => look(h).connected).map((h) => h.name), running: run };
-}
-async function cmdPc(args) {
-  noSubs(); const [verb, name, target] = args.filter((a) => !a.startsWith("--")), all = loadPcs();
-  if (verb === "add") {
-    if (!/^[a-z0-9][\w-]{0,30}$/i.test(name || "") || ["all", "this"].includes(name)) die(2, "name the PC with letters, digits and dashes (not all or this), for example: subhub pc add laptop me@laptop.local");
-    if (Object.hasOwn(all, name)) die(2, `there is a PC called ${name} already (${all[name].host}). Remove it first: subhub pc remove ${name}`);
-    const m = (target || "").match(/^((?:[\w.\\+-]+@)?(?:[\w.-]+|\[[\da-f:.]+(?:%\w+)?\]))(?::(\d{1,5}))?$/i); if (!m || /^-|@-/.test(m[1])) die(2, "say how SSH reaches it, for example: subhub pc add laptop me@laptop.local (or a name from your SSH settings, and :port when it isn't 22)");
-    const pc = { host: m[1].replace(/[[\]]/g, ""), ...(m[2] ? { port: +m[2] } : {}) }, terminal = tty.isatty(0) && tty.isatty(2); let r, seen;
-    if (terminal) {   // the first time SSH may ask about that PC's key: let the user answer, in a connection of its own
-      const p = prep(which("ssh") || die(127, "ssh isn't installed on this computer."), ["-o", "ConnectTimeout=10", ...(pc.port ? ["-p", String(pc.port)] : []), pc.host, "exit"]);
-      if (spawnSync(p.cmd, p.args, { ...p.opts, stdio: "inherit" }).status === 255) die(15, `${name} wasn't added: SSH couldn't connect to ${target}. Is SSH turned on there? README, "Several PCs", says how.`);
-    }
-    for (const via of VIA) { r = await onPc(pc, ["_summary"], { via, timeout: 60000 }); seen = jsonIn(r.out); if (seen?.version) { pc.via = via; break; } if (r.code === 255 || /unknown command '_remote'/.test(r.err)) break; }
-    if (!seen?.version) die(15, `${name} wasn't added: ${pcTrouble(r)}${/key for it$/.test(pcTrouble(r)) ? `: ssh-keygen (if you have no key yet), then ssh-copy-id ${pc.port ? `-p ${pc.port} ` : ""}${pc.host}. For a Windows PC, see README, "Several PCs"` : ""}.`);
-    alone(() => writeJSON(PCS, { ...loadPcs(), [name]: { ...pc, os: seen.os } }, 0o600));
-    console.log(`Added ${name}: ${seen.computer}, SubHub ${seen.version}, ${seen.subs} sub${seen.subs === 1 ? "" : "s"}. Try: subhub --pc ${name} status`); return;
-  }
-  if (verb === "remove") { pcNamed(name); alone(() => { const now = loadPcs(); delete now[name]; writeJSON(PCS, now, 0o600); }); console.log(`Removed ${name}. Nothing changed on that PC.`); return; }
-  if (verb && verb !== "list") die(2, "use: subhub pc, subhub pc add <name> <user@host>, or subhub pc remove <name>.");
-  const rows = await Promise.all(Object.entries(all).map(async ([name, pc]) => { const r = await onPc(pc, ["_summary"], { timeout: 45000 }), s = jsonIn(r.out); return { name, host: pc.host, port: pc.port || 22, ...(s?.version ? { reachable: true, ...s } : { reachable: false, why: pcTrouble(r) }) }; }));
-  rows.unshift({ name: "this", host: "", reachable: true, ...summary() });
-  if (args.includes("--json")) { console.log(JSON.stringify(rows)); return; }
-  const wide = Math.max(...rows.map((r) => r.name.length));
-  for (const r of rows) console.log(`${paint(BOLD, r.name.padEnd(wide))}  ${r.reachable ? `${paint(GREEN, r.computer)} · SubHub ${r.version} · ${r.ready} of ${r.subs} subs ready · ${r.agents.length ? r.agents.join(", ") : "no agent connected"}${r.running ? ` · ${r.running} running` : ""}` : `${r.host} · ${paint(RED, r.why)}`}`);
-  if (rows.length === 1) console.log("No other PCs yet. Add one: subhub pc add <name> <user@host>");
-}
-// What makes sense on every PC at once. Not ask, signin, remove or uninstall: those are for one.
-const EVERYWHERE = ["status", "list", "usage", "jobs", "check", "update", "refresh", "connect", "disconnect", "on", "off", "set", "tracking", "config", "models", "version"];
-async function cmdElsewhere(name, args) {
-  noSubs(); const cmd = args[0];
-  if (!cmd) die(2, `say what to run there, for example: subhub --pc ${name || "laptop"} status`);
-  if (cmd[0] === "_" || ["pc", "--pc", "statusline"].includes(cmd)) die(2, `'${cmd}' is only for the computer you're on.`);
-  if (name === "all") {
-    if (!EVERYWHERE.includes(cmd)) die(2, `'${cmd}' runs on one PC at a time. Nothing was done. On all of them: ${EVERYWHERE.join(", ")}.`);
-    const json = args.includes("--json"), here = start(process.execPath, [SELF, ...args], { timeout: 1800000 });
-    const got = await Promise.all([here.then((r) => ["this", r]), ...Object.entries(loadPcs()).map(async ([n, pc]) => [n, await onPc(pc, args, { timeout: 1800000 })])]), out = {};
-    for (const [n, r] of got) {
-      const why = r.code === 255 ? pcTrouble(r) : ""; if (r.code) process.exitCode = Math.max(process.exitCode || 0, why ? 15 : r.code);
-      if (json) out[n] = jsonIn(r.out) ?? { error: why || clip(r.err || r.out, 300) || `it stopped with code ${r.code}` };
-      else emit(`${paint(BOLD, `== ${n} ==`)}\n${why || [r.out, r.err].map((x) => x.trim()).filter(Boolean).join("\n")}\n`);
-    }
-    if (json) emit(JSON.stringify(out)); return;
-  }
-  const pc = pcNamed(name), ask = cmd === "ask", i = ask ? args.indexOf("--brief-file") : -1; let input;
-  if (i >= 0) { input = readBrief(args[i + 1] || ""); args = [...args.slice(0, i), ...args.slice(i + 2)]; if (!input.trim()) die(2, "the brief file is empty. Nothing was started."); }
-  const terminal = input === undefined && atTerminal(), r = await onPc(pc, args, { show: true, terminal, input, stdin: ask });
-  if (r.code === 255) die(15, `no answer from ${name} (${pc.host}). ${ask ? `If the job had started, it may still be running there: subhub --pc ${name} jobs` : "Is it on, awake and on the same network? subhub pc shows more"}`);
-  process.exit(r.code);
-}
-/** The far end of --pc: gives the command what it would have in a terminal on this computer, and runs it. */
-async function cmdRemote(word) {
-  let j; try { j = JSON.parse(Buffer.from(word || "", "base64url").toString()); } catch {} if (!Array.isArray(j?.args) || j.args.some((a) => typeof a !== "string")) die(2, "_remote is for SubHub on another PC.");
-  const env = { ...process.env, SUBHUB_REMOTE: String(j.pc || "pc"), ...(j.caller ? { SUBHUB_CALLER: JSON.stringify(j.caller) } : {}) }, shell = env.SHELL || "";
-  if (!WIN && /\/(zsh|bash|fish)$/.test(shell)) {   // SSH gives a command a short PATH, without nvm, volta or Homebrew
-    const r = await start(shell, ["-lic", `'${process.execPath.replace(/'/g, `'\\''`)}' -e 'console.log("SUBHUB_ENV" + JSON.stringify(process.env))'`], { timeout: 5000, detached: true });   // detached: an interactive shell must not take the terminal
-    let mine = {}; try { mine = JSON.parse(r.out.match(/SUBHUB_ENV(\{.*\})/)[1]); } catch {}
-    if (mine.PATH) env.PATH = [...new Set([...mine.PATH.split(":"), ...(env.PATH || "").split(":")])].filter(Boolean).join(":");
-    for (const k of ["CODEX_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "COPILOT_HOME", "GEMINI_CLI_HOME", "GROK_HOME", "QWEN_HOME", "KIRO_HOME", "KIMI_CODE_HOME", "KILO_CONFIG_DIR", "CLINE_DIR", "OLLAMA_HOST", "OLLAMA_API_KEY"]) if (mine[k]) env[k] ??= mine[k];
-  }
-  if (MAC && !["_summary", "jobs", "job", "config", "set", "on", "off", "version"].includes(j.args[0]) && run("security", ["show-keychain-info"], { timeout: 5000 }).code !== 0) {
-    if (atTerminal()) { process.stderr.write("SubHub: this Mac keeps its keychain locked for SSH, and some sign-ins are in it. macOS asks for this Mac's password to unlock it.\n"); spawnSync("security", ["unlock-keychain"], { stdio: "inherit" }); }
-    if (run("security", ["show-keychain-info"], { timeout: 5000 }).code !== 0) env.SUBHUB_LOCKED = "1";
-  }
-  process.on("SIGINT", () => {});   // Ctrl+C is for the command
-  const c = spawn(process.execPath, [SELF, ...j.args], { env, stdio: "inherit", windowsHide: true });
-  process.exit(await new Promise((done) => { c.on("error", () => done(1)); c.on("close", (code) => done(code ?? 13)); }));
-}
-
 // ---------------------------------------------------------------- main
 /** The text at the top of this file, or only the part about one command. */
 function help(one) {
@@ -2431,12 +2437,8 @@ function help(one) {
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = rest.filter((x) => x.startsWith("--")), words = rest.filter((x) => !x.startsWith("--"));
 const isHelp = (x) => x === "--help" || x === "-h";
-if ((["ask", "set", "ollama", "--pc"].includes(cmd) ? rest.slice(0, 1) : rest).some(isHelp)) { help(cmd); process.exit(0); }   // before anything runs: update, uninstall and check act at once
+if ((["ask", "set", "ollama"].includes(cmd) ? rest.slice(0, 1) : rest).some(isHelp)) { help(cmd); process.exit(0); }   // before anything runs: update, uninstall and check act at once
 switch (cmd) {
-  case "pc": await cmdPc(rest); break;
-  case "--pc": await cmdElsewhere(rest[0], rest.slice(1)); break;
-  case "_remote": await cmdRemote(rest[0]); break;
-  case "_summary": console.log(JSON.stringify(summary())); break;
   case "list": await cmdList(rest.includes("--refresh")); break;
   case "models": await cmdModels(words[0], flags.includes("--json")); break;
   case "ask": await cmdAsk(rest); break;
@@ -2451,7 +2453,7 @@ switch (cmd) {
     const i = rest.indexOf("--connect"), named = (i >= 0 ? rest[i + 1] : process.env.SUBHUB_CONNECT) || "";
     await cmdInstall({ want: named.split(/[\s,]+/).filter(Boolean), check: flags.includes("--check") }); break;
   }
-  case "uninstall": cmdUninstall(); break;
+  case "uninstall": await cmdUninstall(); break;
   case "check": await cmdCheck(rest); break;
   case "usage": await cmdUsage(rest); break;
   case "update": await cmdUpdate(rest); break;
@@ -2464,7 +2466,8 @@ switch (cmd) {
     break;
   }
   case "signin": await cmdSignin(rest); break;
-  case "remove": cmdRemove(rest[0]); break;
+  case "remote": await cmdRemote(rest); break;
+  case "remove": await cmdRemove(rest[0]); break;
   case "set": cmdSet(rest); break;
   case "on": case "off": await cmdOnOff(cmd === "on", rest[0]); break;
   case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","statusline":false})')); break;

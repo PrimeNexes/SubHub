@@ -38,13 +38,13 @@ The user runs sign-ins in a terminal: they open a browser.
 
 Leave out the text to clear a setting. They are kept in `~/.subhub/config.json` (`subhub config` shows it) and apply from the next job.
 
-## Several PCs
-Any `subhub` command can run on another of the user's PCs, over SSH. Each PC keeps its own accounts, settings and jobs.
+## From another device
+Claude Code, Codex, Cursor and Antigravity each have a remote feature of their own. `subhub remote on <sub>` turns it on for that account. The user then opens that vendor's app or web page anywhere, starts an agent on this computer, and asks it to run `subhub` for them.
 
-- `subhub pc` shows them all: reachable or not, subs ready, agents connected, running jobs.
-- `subhub --pc <name> <command…>` runs a command there, for example `subhub --pc laptop off claude-2`. `--pc all` runs it on every PC, this one too (not `ask`, `job`, `signin`, `remove` or `uninstall`). Sub names can mean another account on each PC: look at the status there first.
-- `subhub pc add <name> <user@host>` adds one, and `subhub pc remove <name>` forgets it. The user runs `add` in a terminal, because SSH may ask questions. SSH has to be on there, with a key, and SubHub installed.
-- Sign-ins there: `subhub --pc <name> signin <sub>`, run by the user in a terminal.
+- One account is enough to manage all of SubHub on a computer. Do it once on each computer; with the same account they all show in one place.
+- `subhub remote` shows which are on and where to open them, `subhub remote off <sub>` turns one off, and `subhub remote pair <codex sub>` gives a new code for the ChatGPT app.
+- `--in <folder>` picks the folder. Cursor needs it: a git repository with a remote.
+- Run it only when the user asks: whoever is signed in to that account can then start agents on this computer. Claude Code asks a question the first time, so the user runs that one in a terminal.
 
 ## Does it work?
 - Every real job teaches SubHub whether a sub works, at no cost. A sub at its limit is skipped until its reset time.
