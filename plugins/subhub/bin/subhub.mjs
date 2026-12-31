@@ -2343,7 +2343,8 @@ async function keepRunning(s, bin, args, cwd) {
   try { c = spawn(p.cmd, p.args, { ...p.opts, cwd, env: remoteEnv(s), detached: true, stdio: ["ignore", fd, fd], windowsHide: true }); } finally { fs.closeSync(fd); }
   c.on("error", (e) => { over = true; fs.appendFileSync(log, e.message); }); c.on("exit", () => (over = true)); c.unref();
   const asks = () => /not trusted|\[y\/N\]|\(y\/n\)/i.test(text()), url = () => text().match(/https:\/\/claude\.ai\/code[^\s\x1b"')]*/)?.[0] || "";
-  for (let i = 0; i < 40 && !over && !asks() && !(i > 7 && url()); i++) await sleep(250);   // ten seconds: a refused sign-in or folder ends it sooner
+  // Ten seconds from its first words; a slow computer gets 45 to say them. A refused sign-in or folder ends it sooner.
+  for (let i = 0, spoke = 0; i < 180 && spoke < 40 && !over && !asks() && !(i > 7 && url()); i++) { await sleep(250); if (spoke || text().trim()) spoke++; }
   if (asks()) { if (!over) killTree(c.pid, "SIGKILL"); return { ask: true, problem: "it has to ask you something first" }; }
   if (over) return { problem: saidLast(text()) };
   return { pid: c.pid, born: born(c.pid), ...(url() ? { url: url() } : {}) };
