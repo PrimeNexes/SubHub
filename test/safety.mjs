@@ -31,6 +31,14 @@ if (a[0] === "plugin") {
   if (tool === "agy" && a[1] === "uninstall") rm(".gemini", "config", "plugins", "subhub");
   process.exit(0);
 }
+if (tool === "security") process.exit(0);   // an open keychain
+if (tool === "ssh") {   // the "PC" is the throwaway home named after the @. As over SSH: its shell, starting in its home, with none of the caller's own variables
+  fs.appendFileSync(path.join(home, "ssh-calls.log"), JSON.stringify(a) + "\\n"); const there = path.join(home, "..", a.at(-2).split("@")[1]);
+  if (!fs.existsSync(there)) { console.error("ssh: connect to host port 22: No route to host"); process.exit(255); }
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|SUBHUB|CODEX|SHELL$|path$)/i.test(k)));
+  const PATH = path.join(there, ".local", "bin") + path.delimiter + process.env.PATH; console.log("Welcome to this PC");
+  process.exit((await import("node:child_process")).spawnSync(a.at(-1), { shell: true, cwd: there, stdio: "inherit", env: { ...env, PATH, HOME: there, USERPROFILE: there } }).status ?? 1);
+}
 if (tool !== "claude") process.exit(1);
 const who = JSON.parse(fs.readFileSync(path.join(dir, "who.json"), "utf8"));
 if (a[0] === "auth" && process.env.STANDIN_SLOW) await new Promise((r) => setTimeout(r, +process.env.STANDIN_SLOW));
@@ -456,6 +464,30 @@ const CHECKS = {
     await go([["run_command", { command: `node -e "console.log('y'.repeat(50000))"` }]]); ok(/only the last 20000 of 5000\d characters/.test(got[0]), "a cut command output says so", got[0].slice(0, 100));
     srv.close();
   },
+};
+
+CHECKS["other PCs"] = async (ok) => {
+  const H = home(), B = home(), b = path.basename(B), log = () => rd(path.join(H, "ssh-calls.log")) || ""; cli(H, "ssh"); cli(B, "security"); known(H); who(path.join(B, ".claude"), "b@x.com");
+  let r = await sh(H, ["pc", "add", "two", "me@" + b]); ok(r.code === 15 && /didn't answer there/.test(r.err) && !rd(path.join(H, ".subhub", "pcs.json")), "a PC without SubHub isn't added, and says why", r.out + r.err);
+  mk(installed(B), rd(ENGINE)); r = await sh(H, ["pc", "add", "two", "me@" + b + ":2200"]); ok(r.code === 0 && /^Added two: /m.test(r.out) && json(path.join(H, ".subhub", "pcs.json")).two.port === 2200 && /"-p","2200"/.test(log()), "pc add", r.out + r.err);
+  const n = log(); for (const bad of [["x", "-oProxyCommand=x"], ["x", "me@-oProxyCommand=x"], ["all", "me@" + b], ["__proto__", "me@" + b], ["x", "a b"]]) { r = await sh(H, ["pc", "add", ...bad]); ok(r.code === 2, `pc add refuses ${bad.join(" ")}`, r.out + r.err); } ok(log() === n, "and starts no ssh for them");
+  r = await sh(H, ["--pc", "two", "status", "--json"]); const s = JSON.parse(r.out.split("\n").find((l) => l[0] === "{")); ok(s.subs.length === 1 && s.subs[0].email === "b@x.com", "--pc runs on the other PC, with its accounts", r.out + r.err);
+  const brief = `it's "two" $HOME %PATH% ^ & | end\nline 2`, job = () => fs.readdirSync(path.join(B, ".subhub", "jobs")).map((d) => rd(path.join(B, ".subhub", "jobs", d, "brief.txt"))).filter((t) => t.includes(brief)).length;
+  r = await sh(H, ["--pc", "two", "ask", "claude-1", "default", brief]); ok(r.code === 0 && /ran as b@x.com/.test(r.out) && job() === 1 && /subhub --pc two job/.test(r.err), "ask there: the brief arrives letter for letter", r.out + r.err);
+  r = await sh(H, ["--pc", "two", "ask", "claude-1", "default"], { feed: [[50, brief]] }); ok(r.code === 0 && job() === 2, "and so does one on stdin", r.out + r.err);
+  mk(path.join(H, "brief.md"), brief); r = await sh(H, ["--pc", "two", "ask", "--brief-file", path.join(H, "brief.md"), "claude-1"]); ok(r.code === 0 && job() === 3, "and one in a file on this PC", r.out + r.err);
+  r = await sh(H, ["--pc", "two", "off", "claude-1"]); ok(r.code === 0 && json(path.join(B, ".subhub", "config.json")).subs["claude-1"].on === false && !rd(path.join(H, ".subhub", "config.json")), "off there changes that PC only", r.out + r.err);
+  r = await sh(H, ["--pc", "two", "ask", "claude-1", "default", "x"]); ok(r.code === 8, "exit codes come back", r.code + r.err); await sh(H, ["--pc", "two", "on", "claude-1"]);
+  who(path.join(B, ".claude"), "main@x.com"); fs.rmSync(path.join(B, ".subhub", "registry.json")); await sh(H, ["--pc", "two", "refresh"]);
+  r = await sh(H, ["--pc", "two", "ask", "claude-1", "default", "x"], { env: { CLAUDECODE: "1" } }); ok(r.code === 6, "the caller's own account is refused on the other PC too", r.code + r.out + r.err);
+  await sh(H, ["pc", "add", "gone", "me@" + b]); const pcs = json(path.join(H, ".subhub", "pcs.json")); pcs.gone.host = "me@nowhere"; mk(path.join(H, ".subhub", "pcs.json"), JSON.stringify(pcs));
+  r = await sh(H, ["pc", "--json"]); const rows = Object.fromEntries(JSON.parse(r.out).map((x) => [x.name, x])); ok(rows.this.reachable && rows.two.reachable && rows.two.ready === 1 && !rows.gone.reachable && /No route/.test(rows.gone.why), "pc shows every PC, also one that is off", r.out + r.err);
+  r = await sh(H, ["--pc", "all", "version"]); ok(r.code === 15 && /== this ==\nsubhub /.test(r.out) && /== two ==[\s\S]*\nsubhub /.test(r.out) && /== gone ==\ncan't be reached/.test(r.out), "--pc all runs on each, and tells which didn't answer", r.out + r.err);
+  const calls = log(); r = await sh(H, ["--pc", "all", "uninstall"]); ok(r.code === 2, "--pc all refuses uninstall", r.out + r.err); r = await sh(H, ["--pc", "two", "status"], { env: { SUBHUB_DEPTH: "1" } }); ok(r.code === 3 && log() === calls, "a sub can't reach other PCs", r.out + r.err);
+  r = await sh(H, ["pc", "remove", "two"]); ok(r.code === 0 && !json(path.join(H, ".subhub", "pcs.json")).two && fs.existsSync(installed(B)), "pc remove forgets it and changes nothing there", r.out + r.err);
+  // a Mac's locked keychain: the account isn't taken for signed out
+  fs.rmSync(path.join(H, ".claude", "who.json")); r = await sh(H, ["status", "--json", "--refresh"], { env: { SUBHUB_LOCKED: "1" } }); ok(JSON.parse(r.out).subs[0].state === "ok", "with a locked keychain an account stays as last seen", r.out);
+  r = await sh(H, ["ask", "claude-1", "default", "x"], { env: { SUBHUB_LOCKED: "1" } }); ok(r.code === 7 && /keychain/.test(r.err), "and isn't used", r.out + r.err);
 };
 
 let failures = 0, passed = 0;

@@ -16,3 +16,8 @@ jobs:
       - run: node --check plugins/subhub/bin/subhub.mjs
       - run: node test/safety.mjs
       - run: node test/smoke.mjs
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -project SubHub.xcodeproj -scheme SubHub -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO build

@@ -225,8 +225,12 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
     /// Why the last look at the accounts gave nothing, while the window still shows the one before it.
     var stale: String?
     /// The app's copy is newer than the installed one. An older copy never replaces a newer one.
-    var canUpdate: Bool { status.map { newer(bundledVersion, than: $0.version) } ?? false }
+    var canUpdate: Bool { pc == nil && (status.map { newer(bundledVersion, than: $0.version) } ?? false) }
     var running: [Job] { jobs.filter(\.running) }
+    /// The PC the window shows, by its name in `subhub pc`. nil: this Mac.
+    private(set) var pc = UserDefaults.standard.string(forKey: "pc")
+    /// The other PCs the user added, by name.
+    private(set) var pcs: [String] = []
 
     /// Moves on once a minute, so that pages with "2m ago" on them are drawn again.
     private(set) var now = Date()
@@ -239,10 +243,27 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
     /// The user's shell, asked once at launch. All that runs `subhub` waits for it: without its folders a change could go where the agent doesn't look.
     private let shell = Task { await readShell() }
 
-    /// Runs subhub and returns what it said.
-    func tell(_ args: [String], timeout: Double = 60) async -> RunResult { await shell.value; return await run(engine, args, timeout: timeout) }
+    /// Runs subhub on the PC the window shows, and returns what it said.
+    func tell(_ args: [String], timeout: Double = 60) async -> RunResult { await tell(args, on: pc, timeout: timeout) }
+    private func tell(_ args: [String], on pc: String?, timeout: Double) async -> RunResult { await shell.value; return await run(engine, Self.there(pc) + args, timeout: timeout) }
+    private static func there(_ pc: String?) -> [String] { pc.map { ["--pc", $0] } ?? [] }
+    /// Shows another PC. nil: this Mac.
+    func use(_ name: String?) {
+        guard name != pc else { return }
+        pc = name; UserDefaults.standard.set(name, forKey: "pc")
+        asked += 1; shown = asked   // an answer still on its way is about the PC before
+        status = nil; stale = nil; jobs = []; models = [:]; phase = .loading
+        if let s: Status = recall("status") { status = s; jobs = recall("jobs") ?? []; phase = .ready }
+        Task { await refresh(cached: true); await refresh() }
+    }
+    private func readPCs() {
+        struct PC: Decodable {}
+        let all = (try? Data(contentsOf: URL(fileURLWithPath: home + "/.subhub/pcs.json"))).flatMap { try? JSONDecoder().decode([String: PC].self, from: $0) } ?? [:]
+        let names = all.keys.sorted(); if names != pcs { pcs = names }
+        if let pc, !names.contains(pc) { use(nil) }
+    }
     /// What the window showed last, kept with SubHub's own files, so that the next launch shows it at once.
-    private func kept(_ name: String) -> URL { URL(fileURLWithPath: home + "/.subhub/cache/app-\(name).json") }
+    private func kept(_ name: String) -> URL { URL(fileURLWithPath: home + "/.subhub/cache/app-\(name)\(pc.map { "-" + $0 } ?? "").json") }
     private func recall<T: Decodable>(_ name: String) -> T? { (try? Data(contentsOf: kept(name))).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
 
     /// Changes when a terminal or an agent changed the settings, the accounts or the jobs, so the window follows.
@@ -252,15 +273,18 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         }.joined(separator: "|")
     }
     func follow() async {
+        readPCs()
         if FileManager.default.isExecutableFile(atPath: engine), let s: Status = recall("status") { status = s; jobs = recall("jobs") ?? []; phase = .ready } else { await refresh(cached: true) }
         await refresh()
         var looked = Date()
         for tick in 1... {
             try? await Task.sleep(for: .seconds(1))
             if Task.isCancelled { return }
+            readPCs()
             guard !busy, NSApp.occlusionState.contains(.visible) else { continue }   // no work while nobody sees the window
             // once a minute too: a limit ends, and "2m ago" grows old, without any file changing
-            if filesStamp() != stamp || looked.timeIntervalSinceNow < -60 { looked = Date(); now = looked; await refresh(cached: true) } else if !running.isEmpty, tick % 3 == 0 { await refreshJobs() }
+            // Another PC's files can't be watched from here, so it's asked now and then.
+            if (pc == nil && filesStamp() != stamp) || looked.timeIntervalSinceNow < -60 { looked = Date(); now = looked; await refresh(cached: true) } else if !running.isEmpty, tick % (pc == nil ? 3 : 10) == 0 { await refreshJobs() }
         }
     }
     /// Reads everything again. cached: without asking the accounts, which can take seconds; force: asks them all, even if that was a moment ago.
@@ -286,7 +310,7 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
             if s != status { status = s; try? data.write(to: kept("status"), options: .atomic) }   // the same again would redraw every page for nothing
             stale = nil; phase = .ready
         }
-        else if let h = try? JSONDecoder().decode(Head.self, from: data), newer(bundledVersion, than: h.version) { status = nil; phase = .outdated(h.version) }
+        else if let h = try? JSONDecoder().decode(Head.self, from: data), pc == nil, newer(bundledVersion, than: h.version) { status = nil; phase = .outdated(h.version) }
         else if cached && phase == .loading { return }   // the full look comes next
         else {
             let why = String((r.err.isEmpty ? r.out : r.err).trimmed.prefix(400))
@@ -294,22 +318,25 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         }
     }
     func refreshJobs() async {
-        let data = Data(await tell(["jobs", "--json"]).out.utf8)
+        let at = pc, data = Data(await tell(["jobs", "--json"]).out.utf8)
+        guard at == pc else { return }
         if let j = try? JSONDecoder().decode([Job].self, from: data), j != jobs { jobs = j; try? data.write(to: kept("jobs"), options: .atomic) }
     }
     func readModels(_ account: String) async {
-        let r = await tell(["models", account, "--json"], timeout: 30)
+        let at = pc, r = await tell(["models", account, "--json"], timeout: 30)
+        guard at == pc else { return }
         if let m = try? JSONDecoder().decode([ModelChoice].self, from: Data(r.out.utf8)) { models[account] = m }
     }
 
     /// Runs a subhub command that changes something, then reads the new state. Those that write settings go one after another;
-    /// stopping a job, testing and updating don't, so nothing waits for a long one, least of all Stop.
-    func change(_ key: String, _ args: [String], timeout: Double = 120, show: Bool = false) async {
+    /// stopping a job, testing and updating don't, so nothing waits for a long one, least of all Stop. on: another PC than the one shown.
+    func change(_ key: String, _ args: [String], timeout: Double = 120, show: Bool = false, on other: String?? = nil) async {
         working.insert(key)
+        let at = other ?? pc   // the PC it was asked for, also when it has to wait
         let queued = !["job", "check", "update"].contains(args.first), before = queued ? last : nil
         let mine = Task {
             await before?.value
-            let r = await tell(args, timeout: timeout), said = Self.said(r), text = Said(key: key, text: said.isEmpty ? "subhub \(args.first ?? "") stopped with code \(r.code) and gave no reason." : said)
+            let r = await tell(args, on: at, timeout: timeout), said = Self.said(r), text = Said(key: key, text: said.isEmpty ? "subhub \(args.first ?? "") stopped with code \(r.code) and gave no reason." : said)
             // a warning counts too: something wasn't changed, or was kept as a copy
             if show { report = text } else if r.code != 0 || !r.err.trimmed.isEmpty { message = text }
             await refresh(cached: true)
@@ -344,13 +371,16 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         }
     }
     /// Sign-ins are interactive: they run in Terminal, where the user sees the command first.
-    func signIn(_ args: [String]) {
-        let cmd = ([engine, "signin"] + args).map(q).joined(separator: " "), path = home + "/.subhub/signin.command"
-        let text = "#!/bin/sh\nclear\nprintf '%s\\n\\n' \(q("SubHub runs: subhub signin " + args.joined(separator: " ")))\n\(cmd)\nprintf '\\n%s\\n' 'You can close this window and go back to SubHub.'\n"
+    func signIn(_ args: [String]) { inTerminal(Self.there(pc) + ["signin"] + args) }
+    /// SSH may ask about the PC's key, or say what is missing, so this runs in Terminal too.
+    func addPC(_ name: String, _ host: String) { inTerminal(["pc", "add", name, host]) }
+    private func inTerminal(_ args: [String]) {
+        let cmd = ([engine] + args).map(q).joined(separator: " "), path = home + "/.subhub/signin.command"
+        let text = "#!/bin/sh\nclear\nprintf '%s\\n\\n' \(q("SubHub runs: subhub " + args.joined(separator: " ")))\n\(cmd)\nprintf '\\n%s\\n' 'You can close this window and go back to SubHub.'\n"
         do {
             try text.write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        } catch { message = Said(key: "signin", text: "Couldn't open Terminal for the sign-in: \(error.localizedDescription)") }
+        } catch { message = Said(key: "signin", text: "Couldn't open Terminal: \(error.localizedDescription)") }
     }
 }

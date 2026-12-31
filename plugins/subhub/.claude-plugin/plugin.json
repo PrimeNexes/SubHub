@@ -1,6 +1,6 @@
 {
   "name": "subhub",
-  "version": "0.12.0-alpha",
+  "version": "0.13.0-alpha",
   "description": "Sub-agents that run on your other AI subscriptions (Claude, Codex, Cursor, Antigravity, Ollama).",
   "author": { "name": "Pranay Desai" },
   "homepage": "https://github.com/PrimeNexes/SubHub",

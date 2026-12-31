@@ -52,10 +52,10 @@ struct AgentView: View {
             }
             Section("Files") {
                 ForEach(agent.files, id: \.self) { f in
-                    LabeledContent { Button("Show in Finder") { reveal(f) }.controlSize(.small) } label: { Text(f).font(.callout.monospaced()).textSelection(.enabled) }
+                    LabeledContent { if hub.pc == nil { Button("Show in Finder") { reveal(f) }.controlSize(.small) } } label: { Text(f).font(.callout.monospaced()).textSelection(.enabled) }
                 }
                 if let a = agent.allowed {
-                    LabeledContent { Button("Show in Finder") { reveal(a.file) }.controlSize(.small) } label: {
+                    LabeledContent { if hub.pc == nil { Button("Show in Finder") { reveal(a.file) }.controlSize(.small) } } label: {
                         Text(a.file).font(.callout.monospaced()).textSelection(.enabled)
                         Text("Your own settings, with \(a.rules.count) entries from SubHub in permissions.allow").font(.caption).foregroundStyle(.secondary)
                     }
@@ -99,6 +99,8 @@ struct AccountView: View {
     @State private var useFor = ""
     @State private var notes = ""
     @State private var removing = false
+    /// The PC this account is on: what was typed is saved there, also when the window shows another by then.
+    @State private var pc: String?
 
     private var key: String { "account:" + account.name }
     private var models: [ModelChoice] { hub.models[account.name] ?? [] }
@@ -172,8 +174,8 @@ struct AccountView: View {
             }
         }
         .formStyle(.grouped).navigationTitle(account.name)
-        .onAppear { load() }
-        .onDisappear { if edited, hub.status?.subs.contains(where: { $0.name == account.name }) == true { save() } }   // what was typed isn't lost by going to another page
+        .onAppear { pc = hub.pc; load() }
+        .onDisappear { if edited, hub.pc != pc || hub.status?.subs.contains(where: { $0.name == account.name }) == true { save() } }   // what was typed isn't lost by going to another page
         .onChange(of: account.use_for) { old, new in if useFor.trimmed == (old ?? "") { useFor = new ?? "" } }   // changed elsewhere, and not being edited here
         .onChange(of: account.notes) { old, new in if notes.trimmed == (old ?? "") { notes = new ?? "" } }
         .task { await hub.readModels(account.name) }
@@ -183,7 +185,7 @@ struct AccountView: View {
     private func save() {
         useFor = useFor.trimmed; notes = notes.trimmed
         let changed = [("use_for", useFor, account.use_for), ("notes", notes, account.notes)].filter { $0.1 != ($0.2 ?? "") }
-        Task { for (field, text, _) in changed { await hub.change(key, ["set", account.name, field] + (text.isEmpty ? [] : [text])) } }
+        let pc = pc; Task { for (field, text, _) in changed { await hub.change(key, ["set", account.name, field] + (text.isEmpty ? [] : [text]), on: .some(pc)) } }
     }
 }
 
@@ -308,15 +310,15 @@ struct SettingsView: View {
                     }
                     LabeledContent("SubHub \(s.version)") {
                         if hub.canUpdate { Button("Update to \(bundledVersion)") { Task { await hub.install() } }.disabled(!hub.working.isEmpty) }
-                        else { Text("Up to date with this app").foregroundStyle(.secondary) }
+                        else { Text(hub.pc.map { "On \($0)" } ?? "Up to date with this app").foregroundStyle(.secondary) }
                     }
                 } footer: { Text("Update All runs the update command of Claude Code, Codex, Cursor and Antigravity.") }
-                Section {
+                if hub.pc == nil { Section {
                     Button("Uninstall SubHub…", role: .destructive) { leaving = true }.disabled(!hub.working.isEmpty)
                         .confirmationDialog("Uninstall SubHub?", isPresented: $leaving) {
                             Button("Uninstall", role: .destructive) { Task { await hub.change("uninstall", ["uninstall"], show: true) } }
                         } message: { Text("This disconnects every agent and removes the subhub command. Sign-ins, settings and past tasks stay in ~/.subhub.") }
-                }
+                } }
             } else { Text("Set up SubHub in its main window first.").foregroundStyle(.secondary) }
         }
         .formStyle(.grouped).frame(width: 520).fixedSize(horizontal: false, vertical: true)
@@ -327,6 +329,7 @@ struct SettingsView: View {
         .onAppear { notes = hub.status?.notes ?? "" }
         .onDisappear { if let s = hub.status, notes.trimmed != (s.notes ?? "") { save() } }
         .onChange(of: hub.status?.notes) { old, new in if notes.trimmed == (old ?? "") { notes = new ?? "" } }
+        .onChange(of: hub.pc) { notes = hub.status?.notes ?? "" }   // a note not saved yet is for the PC it was written for
     }
     private func save() { notes = notes.trimmed; Task { await hub.change("notes", ["set", "notes"] + (notes.isEmpty ? [] : [notes])) } }
 }

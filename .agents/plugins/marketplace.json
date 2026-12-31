@@ -1,8 +1,8 @@
 {
   "name": "subhub",
   "owner": { "name": "Pranay Desai" },
-  "metadata": { "description": "SubHub: sub-agents for any AI agent, run on your other AI subscriptions.", "version": "0.12.0-alpha" },
+  "metadata": { "description": "SubHub: sub-agents for any AI agent, run on your other AI subscriptions.", "version": "0.13.0-alpha" },
   "plugins": [
-    { "name": "subhub", "source": "./plugins/subhub", "description": "Sub-agents that run on your other AI subscriptions.", "version": "0.12.0-alpha" }
+    { "name": "subhub", "source": "./plugins/subhub", "description": "Sub-agents that run on your other AI subscriptions.", "version": "0.13.0-alpha" }
   ]
 }

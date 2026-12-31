@@ -36,7 +36,7 @@ struct MainView: View {
                 } description: { Text(why.isEmpty ? "The subhub command gave no answer." : why).textSelection(.enabled) } actions: {
                     if hub.working.isEmpty {
                         Button("Try Again") { Task { await hub.refresh(force: true) } }
-                        Button("Install Again") { Task { await hub.install() } }
+                        if hub.pc == nil { Button("Install Again") { Task { await hub.install() } } } else { Button("Show This Mac") { hub.use(nil) } }
                     } else { ProgressView().controlSize(.small) }
                 }
             case .ready:
@@ -52,6 +52,7 @@ struct MainView: View {
             }
         }
         .tells { !SettingsView.keys.contains($0) }
+        .toolbar { ToolbarItem(placement: .navigation) { PCMenu() } }
         .task { await hub.follow() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if hub.phase != .loading, !hub.busy, hub.looking == 0 { Task { await hub.refresh() } }
@@ -65,7 +66,7 @@ struct MainView: View {
         case .agent(let id):
             if let a = hub.status?.agents.first(where: { $0.id == id }) { AgentView(agent: a).id(id) } else { ConnectionsView(page: $page) }
         case .account(let name):
-            if let s = hub.status?.subs.first(where: { $0.name == name }) { AccountView(account: s, page: $page).id(name) } else { ConnectionsView(page: $page) }
+            if let s = hub.status?.subs.first(where: { $0.name == name }) { AccountView(account: s, page: $page).id("\(hub.pc ?? "")|\(name)") } else { ConnectionsView(page: $page) }
         }
     }
 }
@@ -148,6 +149,32 @@ private struct Fact: View {
     let icon: String; let text: String
     init(_ icon: String, _ text: String) { self.icon = icon; self.text = text }
     var body: some View { Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: icon).foregroundStyle(.tint) } }
+}
+
+/// Which PC the window shows, and a way to add one.
+struct PCMenu: View {
+    @Environment(Hub.self) private var hub
+    @State private var adding = false
+    @State private var name = ""
+    @State private var host = ""
+    var body: some View {
+        Menu {
+            Picker("Show", selection: Binding(get: { hub.pc }, set: { hub.use($0) })) {
+                Text("This Mac").tag(String?.none)
+                ForEach(hub.pcs, id: \.self) { Text($0).tag(String?.some($0)) }
+            }.pickerStyle(.inline)
+            Divider()
+            Button("Add a PC…") { name = ""; host = ""; adding = true }
+        } label: { Label(hub.pc ?? "This Mac", systemImage: "desktopcomputer").labelStyle(.titleAndIcon) }
+            .disabled(hub.busy || hub.phase == .missing)
+            .help("Which computer this window shows")
+            .alert("Add a PC", isPresented: $adding) {
+                TextField("Name, such as laptop", text: $name)
+                TextField("SSH address, such as me@laptop.local", text: $host)
+                Button("Add") { hub.addPC(name.trimmed, host.trimmed) }.disabled(name.trimmed.isEmpty || host.trimmed.isEmpty)
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("SubHub reaches it over SSH, so SSH has to be on there and SubHub installed. This opens Terminal.") }
+    }
 }
 
 struct AddAccountMenu: View {

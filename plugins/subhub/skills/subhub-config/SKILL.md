@@ -38,6 +38,14 @@ The user runs sign-ins in a terminal: they open a browser.
 
 Leave out the text to clear a setting. They are kept in `~/.subhub/config.json` (`subhub config` shows it) and apply from the next job.
 
+## Several PCs
+Any `subhub` command can run on another of the user's PCs, over SSH. Each PC keeps its own accounts, settings and jobs.
+
+- `subhub pc` shows them all: reachable or not, subs ready, agents connected, running jobs.
+- `subhub --pc <name> <command…>` runs a command there, for example `subhub --pc laptop off claude-2`. `--pc all` runs it on every PC, this one too (not `ask`, `job`, `signin`, `remove` or `uninstall`). Sub names can mean another account on each PC: look at the status there first.
+- `subhub pc add <name> <user@host>` adds one, and `subhub pc remove <name>` forgets it. The user runs `add` in a terminal, because SSH may ask questions. SSH has to be on there, with a key, and SubHub installed.
+- Sign-ins there: `subhub --pc <name> signin <sub>`, run by the user in a terminal.
+
 ## Does it work?
 - Every real job teaches SubHub whether a sub works, at no cost. A sub at its limit is skipped until its reset time.
 - `subhub check [sub…]` tests now: free checks first, then one tiny prompt where those can't tell. That uses a little of the sub's usage, so run it only when the user asks.

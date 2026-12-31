@@ -15,7 +15,7 @@ You pay for several AI subscriptions: a second Claude account, a team and a pers
 - parallel side work
 - carrying on after a usage limit
 
-It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon: state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
+It runs on **macOS, Linux and Windows**. One Node.js file, `subhub.mjs`, does the work, using only Node's built-in modules. There's no server and no daemon, also with [several PCs](#several-pcs): state is plain files in `~/.subhub`, and a background job is one process that ends with the job.
 
 ## Install
 
@@ -203,6 +203,38 @@ subhub signin gemini --new
 **More than one Codex account.** Pick the ChatGPT account or workspace in the browser. SubHub skips duplicates. Each new account gets its own `CODEX_HOME` in `~/.subhub/accounts/codex-N`, with a separate configuration and [file-based credential storage](https://developers.openai.com/codex/auth/#credential-storage). Your default `~/.codex` sign-in and settings aren't touched. Keep the new folder's `auth.json` private.
 
 **More than one Antigravity account.** `agy` keeps one sign-in per computer, in the system keyring. A second Google account gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` and makes agy keep that sign-in in a file there instead of the keyring. After the sign-in it checks that the first account's keyring entry is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Models, usage, runs and follow-ups of each account all use its own folder.
+
+## Several PCs
+
+Install SubHub on each PC, then manage all of them from any one:
+
+```sh
+subhub pc add laptop me@laptop.local      # once, in a terminal
+subhub pc                                 # every PC: reachable, subs ready, agents, running jobs
+subhub --pc laptop status                 # any subhub command, on that PC
+subhub --pc laptop off claude-2
+subhub --pc laptop ask --in ~/code/app codex-1 default "Run the tests and report"
+subhub --pc all update                    # on every PC, this one too
+```
+
+There's still no server. SSH carries the command, and the SubHub on that PC does the work with its own accounts, settings and jobs. No sign-in is copied between PCs. The Mac app has a menu at the top left that switches the window to another PC.
+
+**What each PC needs:**
+
+1. SubHub, this version or newer.
+2. SSH turned on. macOS: System Settings, General, Sharing, Remote Login. Linux: the `openssh-server` package. Windows: Settings, System, Optional features, [OpenSSH Server](https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse), then start its service.
+3. Your SSH key: `ssh-keygen` if you have none, then `ssh-copy-id me@laptop.local`. For a Windows PC, add the key [by hand](https://learn.microsoft.com/windows-server/administration/openssh/openssh_keymanagement) (an administrator's keys go in another file there). SubHub needs a key because the Mac app and your agents can't type a password.
+
+**From anywhere.** At home, the PC's name or address is enough. Away from home, put your PCs on one private network such as [Tailscale](https://tailscale.com) and add them by their name there. Don't open the SSH port to the internet for this: whoever gets in can start agents with full access. From a phone, any SSH app that reaches one of your PCs can run `subhub` there, and through it all the others.
+
+**Good to know:**
+- Each PC has its own list of PCs. Run `subhub pc add` on every one you want to manage the others from.
+- `--pc` comes right after `subhub`. The entries `connect` adds for your agents don't cover it, so they ask you before they use another PC (Cursor's entry covers every command). A sub can't use it at all.
+- `ask` starts in the home folder there, unless `--in` names another. `--brief-file` is read on the PC you're on.
+- Sign-ins there show a link or code to open here. Codex uses its device code, which you may have to allow in ChatGPT's security settings.
+- **Macs** can keep the keychain locked for SSH, and Claude Code, Cursor and Antigravity keep sign-ins in it. In a terminal, SubHub has that Mac ask for its password. Elsewhere, such as in the app, it shows those accounts as last seen with a note, and doesn't use them.
+- **Windows** ends background jobs when the SSH connection closes, so `ask --bg` is refused there. Leave out `--bg`.
+- This has been tried over real SSH between Linux accounts only. macOS and Windows are covered by the automated test, with a stand-in for SSH.
 
 ## Settings
 
