@@ -125,6 +125,18 @@ struct AccountView: View {
                     if let t = account.health?.checked { Text("Checked \(ago(t))").font(.callout).foregroundStyle(.secondary).help(account.health?.reason ?? "") }
                 }
             }
+            if let r = account.remote, r.state != "none" {
+                Section {
+                    LabeledContent(r.what) {
+                        HStack {
+                            Text(r.state == "on" ? "On" : r.state == "stopped" ? "Stopped" : "Off").foregroundStyle(.secondary)
+                            if r.state == "on" { Button("Turn Off") { Task { await hub.change("remote:" + account.name, ["remote", "off", account.name]) } }.disabled(hub.working.contains("remote:" + account.name)) }
+                            else { Button("Turn On…") { turnOnRemote() }.disabled(!account.usable) }
+                        }
+                    }
+                    if r.state == "on" { Text("Open \(r.where)").textSelection(.enabled).foregroundStyle(.secondary) }
+                } header: { Text("Reach this Mac from anywhere") } footer: { Text("Uses the account's own remote feature: whoever is signed in to this account can start agents on this Mac. Turning it on opens Terminal, as it may ask you something. The Mac has to stay awake.") }
+            }
             Section("Limits") {
                 if let w = account.usage?.windows, !w.isEmpty {
                     ForEach(Array(w.enumerated()), id: \.offset) { _, x in
@@ -177,6 +189,16 @@ struct AccountView: View {
         .onChange(of: account.use_for) { old, new in if useFor.trimmed == (old ?? "") { useFor = new ?? "" } }   // changed elsewhere, and not being edited here
         .onChange(of: account.notes) { old, new in if notes.trimmed == (old ?? "") { notes = new ?? "" } }
         .task { await hub.readModels(account.name) }
+    }
+    /// Cursor serves one git repository, so the user picks it.
+    private func turnOnRemote() {
+        var args = ["remote", "on", account.name]
+        if account.provider == "cursor" {
+            let p = NSOpenPanel(); p.canChooseFiles = false; p.canChooseDirectories = true; p.message = "Choose a git repository that has a remote."
+            guard p.runModal() == .OK, let u = p.url else { return }
+            args += ["--in", u.path]
+        }
+        hub.inTerminal(args)
     }
     private var edited: Bool { useFor.trimmed != (account.use_for ?? "") || notes.trimmed != (account.notes ?? "") }
     private func load() { useFor = account.use_for ?? ""; notes = account.notes ?? "" }

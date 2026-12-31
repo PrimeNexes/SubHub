@@ -34,6 +34,11 @@
 //   subhub signin claude --new [--email you@x.com] [--sso] | signin codex --new | signin gemini --new
 //   subhub on|off <sub> · subhub set <sub> use_for|model|notes [text] · subhub set order [sub…] · subhub set notes [text]
 //   subhub remove <sub> · subhub config · subhub refresh · subhub version
+//   subhub remote [--json]             which accounts you can reach this computer through, from their own app or web page
+//   subhub remote on <sub…|all> [--in <folder>] · subhub remote off <sub…|all>   turn on that account's own remote feature here (Claude Code
+//                                      Remote Control, Codex remote control, Cursor My Machines, Antigravity Remote Control). An agent you
+//                                      start there runs on this computer, so it can also run subhub for you
+//   subhub remote pair <codex sub>     a new pairing code for the ChatGPT app
 //   subhub ollama [--model M] [task]   a local Ollama model as an agent that can use your other subs
 //
 // ask exit codes: 0 answer · 2 bad sub, model, folder or job, or no brief · 3 loop guard · 4 empty answer · 6 that sub is you
@@ -48,7 +53,7 @@ import tty from "node:tty";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.12.0-alpha";
+const VERSION = "0.13.0-alpha";
 const WIN = process.platform === "win32", MAC = process.platform === "darwin";
 const HOME = os.homedir();
 const SH = path.join(HOME, ".subhub"), REG = path.join(SH, "registry.json"), CFG = path.join(SH, "config.json");
@@ -1100,7 +1105,7 @@ async function cmdStatus(args) {
   const agents = HARNESSES.map((h) => ({ ...look(h), last: last[h.id] || null }));
   const now = Date.now(), host = reg.subs.find((s) => isCaller(s)), tap = statusTapState();
   if (args.includes("--json")) {
-    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name), use_for: pref(s.name, "use_for"), use_for_default: USE_FOR[s.provider], model: pref(s.name, "model"), notes: pref(s.name, "notes"),
+    console.log(JSON.stringify({ version: VERSION, engine: eng, subs: reg.subs.map((s) => { const hh = healthOf(s), u = usageOf(s.name, now); return { name: s.name, provider: s.provider, folder: s.dir, email: s.email, label: s.label, state: s.state, on: isOn(s.name), use_for: pref(s.name, "use_for"), use_for_default: USE_FOR[s.provider], model: pref(s.name, "model"), notes: pref(s.name, "notes"), remote: remoteLook(s),
       health: { state: hh.state, reason: hh.reason || "", checked: hh.checked || null, resets: hh.resets || null, via: s.health?.via || null, usable: usable(hh) },
       usage: u ? { windows: u.wins.map((w) => ({ id: w.id, label: w.label, group: w.group, used: w.used, resets: w.resets })), left: u.left, seen: u.seen || null, via: u.via || null, text: usageText(u, now) } : null }; }),
       agents, found: f, advice: hostAdvice(host, now), statusline: { wanted: tracking(), ...tap }, order: inOrder(reg, now).map((s) => s.name), ordered: !!cfg().order?.length, notes: typeof cfg().notes === "string" ? cfg().notes : "" }));
@@ -2148,7 +2153,8 @@ async function cmdInstall({ want = [], check = false } = {}) {
   if (!onPath && ourLink()) console.log(`\nTo type just subhub, run this once, then open a new terminal:\n  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/${/zsh/.test(process.env.SHELL || "") ? (MAC ? ".zprofile" : ".zshrc") : MAC ? ".bash_profile" : ".bashrc"}`);
 }
 /** Takes SubHub out of every harness and off PATH. The sign-ins, settings and jobs in ~/.subhub stay: only the user deletes those. */
-function cmdUninstall() {
+async function cmdUninstall() {
+  for (const n of Object.keys(loadRemote())) await remoteOff(loadReg().subs.find((s) => s.name === n) || { name: n, dir: "" });
   disconnectAll(); migrate(); statusTap(false); const c = readJSON(CFG); if (c?.statusline) { delete c.statusline; writeJSON(CFG, c); }
   if (WIN) { if (!userPath(false)) console.log(`  SubHub couldn't take its folder off your user PATH. Remove it yourself: ${BIN}`); }
   else if (ourLink()) fs.rmSync(LINK, { force: true });
@@ -2243,8 +2249,9 @@ async function agySignin(bin, dir, name, reg, expect = "") {
   if (mine?.state === "ok") console.log(`\n${mine.name}: ${mine.email}. Test it with: subhub check ${mine.name}`);
   else if (!problems.length) console.log(`\n${name} isn't signed in yet. Run this again to finish.`);
 }
-function cmdRemove(name) {
+async function cmdRemove(name) {
   const reg = loadReg(), s = reg.subs.find((x) => x.name === name) || die(2, `unknown sub '${name}'.`);
+  if (loadRemote()[name]) await remoteOff(s);
   fs.appendFileSync(IGN, `${s.provider}:${s.dir}\n`); reg.subs = reg.subs.filter((x) => x !== s); saveReg(reg); syncAgents();
   console.log(`Removed ${name}. Its sign-in stays; SubHub won't add it back. Undo: delete that line from ${IGN}.`);
 }
@@ -2269,6 +2276,135 @@ async function cmdOnOff(on, name) {
   // off means off: nothing of this sub keeps running. A stopped job can be continued once the sub is on again.
   const running = ls(JOBS).map(jload).filter((j) => j && j.sub === name && j.state === "running");
   for (const m of await Promise.all(running.map(stopJob))) console.log(m);
+}
+
+// ---------------------------------------------------------------- remote: this computer, reached through an account's own remote feature
+// Each vendor has one: a program on this computer calls out to the vendor, and the user starts and steers agents here from that vendor's app or
+// web page, with their own sign-in. SubHub only turns it on and off for the account they pick. It opens no port and sees none of the traffic.
+// claude   `claude remote-control`: a server that has to keep running  (code.claude.com/docs/en/remote-control)
+// codex    `codex remote-control start|stop|pair`: a daemon of its own for each CODEX_HOME, experimental  (learn.chatgpt.com/docs/developer-commands)
+// cursor   `cursor-agent worker start`: has to keep running, and serves git repositories that have a remote  (cursor.com/docs/cloud-agent/self-hosted/my-machines)
+// gemini   `agy remote-control start|stop`: one daemon per computer, for the default sign-in  (antigravity.google/docs/remote-control)
+// ~/.subhub/remote.json: { "<sub>": { started, folder, pid, born, url } }; pid and born only where SubHub itself keeps the program running.
+const REMOTE = path.join(SH, "remote.json"), DESK = path.join(SH, "remote"), loadRemote = () => readJSON(REMOTE) || {};
+const noteRemote = (name, rec) => alone(() => { const all = loadRemote(); if (rec) all[name] = rec; else delete all[name]; writeJSON(REMOTE, all, 0o600); });
+const REACH = {
+  claude: { what: "Claude Code Remote Control", where: "claude.ai/code, or the Code tab of the Claude app" },
+  codex: { what: "Codex remote control", where: "Remote in the ChatGPT app" },
+  cursor: { what: "Cursor My Machines", where: 'cursor.com/agents: pick this computer under "Run in"' },
+  gemini: { what: "Antigravity Remote Control", where: "antigravity.google.com, or the Antigravity app" },
+};
+const remoteLog = (name) => path.join(CACHE, `remote-${name}.log`), remoteName = (s) => `${os.hostname().replace(/\.local$/, "").replace(/[^\w.-]+/g, "-")}-${s.name}`;
+/** When a process began, in milliseconds, or 0. Process ids are used again, after a restart above all: a pid alone doesn't prove that a program is still ours to stop. */
+function born(pid) {
+  if (!alive(pid)) return 0;
+  if (WIN) return +run(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", `[DateTimeOffset]::new((Get-Process -Id ${+pid}).StartTime).ToUnixTimeMilliseconds()`]).out.trim() || 0;
+  return Date.parse(run("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).out.trim() + " UTC") || 0;
+}
+const ourPid = (r) => !!r?.pid && !!r.born && Math.abs(born(r.pid) - r.born) < 3000;
+/** Why an account can't be used for this, or "". */
+const noRemote = (s) => (!REACH[s.provider] ? "Ollama has no remote feature" : s.provider === "gemini" && s.dir ? "Antigravity has one remote connection per computer, for its default sign-in" : "");
+/** state: on, off, stopped (it was on, but its program ended, for example with a restart) or none. */
+function remoteLook(s) {
+  const r = loadRemote()[s.name], why = noRemote(s);
+  const since = r && !r.pid && s.provider === "codex" && r.started < Date.now() - os.uptime() * 1000;   // Codex's daemon doesn't come back after a restart; Antigravity's does
+  return { state: why ? "none" : !r ? "off" : r.pid ? (ourPid(r) ? "on" : "stopped") : !since ? "on" : "stopped", why, what: REACH[s.provider]?.what || "", where: r?.url || REACH[s.provider]?.where || "", folder: r?.folder || "" };
+}
+/** The account's own sign-in, and nothing of the agent that may have run this command. */
+function remoteEnv(s) {
+  const env = envFor(s.provider, s.dir); for (const v of [...CALLER_VARS, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) delete env[v];
+  if (s.dir && s.provider === "claude") env.CLAUDE_CONFIG_DIR = s.dir; return env;
+}
+/** The folder an agent starts in when the user names none: it tells the agent that the user is here to manage SubHub. */
+function desk() {
+  fs.mkdirSync(DESK, { recursive: true });
+  const put = (f, t) => { const p = path.join(DESK, f); if (!pexist(p)) fs.writeFileSync(p, t); };
+  put("AGENTS.md", `# Managing SubHub on this computer
+
+The user reached this computer from another device to manage SubHub, which lends their other AI subscriptions ("subs") to the agents here.
+Run \`subhub\` for them (${launcher()} if it isn't found). \`subhub help\` lists every command.
+
+- \`subhub status\`: the accounts, whether they work, their limits, and the connected agents
+- \`subhub on <sub>\`, \`subhub off <sub>\`, \`subhub set …\`: which accounts agents use, for what, and in which order
+- \`subhub connect <agent>\`, \`subhub disconnect <agent>\`
+- \`subhub jobs\`, \`subhub job <id>\`, \`subhub job stop <id>\`; \`subhub ask --in <folder> <sub|auto> default "<brief>"\` starts one
+- \`subhub check\` and \`subhub update\` only when they ask: the first can use a little of an account, the second installs software
+
+Sign-ins open a browser on this computer, so they need the user here. \`subhub remote off\` can end this very connection: say so and ask first.
+`);
+  put("CLAUDE.md", "@AGENTS.md\n"); return DESK;
+}
+const saidLast = (t) => clip(t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim().split("\n").filter((l) => l.trim() && !/^(WARNING:|\{)/.test(l)).pop() || "it gave no reason", 220);
+/** Windows: a program started without a console loses what the programs it starts print, and they open windows. So this file, started that way, starts it in a hidden console. */
+function keep([bin, ...args]) { const p = prep(bin, args), c = spawn(p.cmd, p.args, { ...p.opts, stdio: "inherit", windowsHide: true }); c.on("error", (e) => { console.error(e.message); process.exit(127); }); c.on("exit", (code) => process.exit(code ?? 1)); }
+/** Starts a program that has to keep running, and watches its first seconds. → { pid, born, url } or { problem, ask } (ask: it wants the user's answer first). */
+async function keepRunning(s, bin, args, cwd) {
+  const log = remoteLog(s.name), fd = fs.openSync(log, "w", 0o600), p = WIN ? { cmd: process.execPath, args: [SELF, "_keep", bin, ...args] } : prep(bin, args), text = () => { try { return read(log); } catch { return ""; } }; let over = false, c;
+  try { c = spawn(p.cmd, p.args, { ...p.opts, cwd, env: remoteEnv(s), detached: true, stdio: ["ignore", fd, fd], windowsHide: true }); } finally { fs.closeSync(fd); }
+  c.on("error", (e) => { over = true; fs.appendFileSync(log, e.message); }); c.on("exit", () => (over = true)); c.unref();
+  const asks = () => /not trusted|\[y\/N\]|\(y\/n\)/i.test(text()), url = () => text().match(/https:\/\/claude\.ai\/code[^\s\x1b"')]*/)?.[0] || "";
+  // Ten seconds from its first words; a slow computer gets 45 to say them. A refused sign-in or folder ends it sooner.
+  for (let i = 0, spoke = 0; i < 180 && spoke < 40 && !over && !asks() && !(i > 7 && url()); i++) { await sleep(250); if (spoke || text().trim()) spoke++; }
+  if (asks()) { if (!over) killTree(c.pid, "SIGKILL"); return { ask: true, problem: "it has to ask you something first" }; }
+  if (over) return { problem: saidLast(text()) };
+  return { pid: c.pid, born: born(c.pid), ...(url() ? { url: url() } : {}) };
+}
+async function remoteOn(s, folder) {
+  const say = (t) => console.log(`  ${s.name}: ${t}`), fail = (t) => { process.exitCode = 1; say(`not on. ${t}`); };
+  const why = noRemote(s); if (why) return fail(`${why}.`);
+  if (s.state !== "ok") return fail(`It's signed out. Sign in first: subhub signin ${s.name}`);
+  const bin = binFor(s.provider); if (!bin) return fail(`Its command, ${BINARY[s.provider]}, isn't found.`);
+  if (remoteLook(s).state === "on" && !["codex", "gemini"].includes(s.provider)) { const r = loadRemote()[s.name]; return say(`already on, in ${tilde(r.folder)}. Open ${r.url || REACH[s.provider].where}`); }
+  const env = remoteEnv(s), name = remoteName(s), cwd = folder || desk(), rec = { started: Date.now(), folder: cwd }, on = (more = "") => say(`on, as ${name}. Open ${rec.url || REACH[s.provider].where}${more}`);
+  if (s.provider === "codex" || s.provider === "gemini") {   // these keep their own daemon
+    if (run(bin, ["remote-control", "--help"], { env }).code !== 0) return fail(`This version of ${BINARY[s.provider]} has no remote control. Update it: subhub update ${s.provider}`);
+    const r = await start(bin, ["remote-control", "start", ...(s.provider === "gemini" ? ["--name", name] : [])], { env, timeout: 180000 });
+    if (r.code !== 0) { if (s.provider === "codex") await start(bin, ["remote-control", "stop"], { env }); return fail(`${REACH[s.provider].what} said: ${saidLast(r.err.trim() ? r.err : r.out)}`); }
+    rec.folder = ""; noteRemote(s.name, rec); on(); if (s.provider === "codex") await remotePair(s); return;
+  }
+  if (s.provider === "cursor" && (!folder || run("git", ["remote"], { cwd }).out.trim() === "")) return fail(`Cursor reaches this computer only through a git repository that has a remote. Name one: subhub remote on ${s.name} --in <folder>`);
+  const args = s.provider === "claude" ? ["remote-control", "--name", name] : ["worker", "start", "--name", name, "--worker-dir", cwd];
+  let r = await keepRunning(s, bin, args, cwd);
+  if (r.ask && s.provider === "claude") {
+    if (!tty.isatty(0) || !tty.isatty(1)) return fail(`Claude Code asks you once to allow this. Run it in a terminal: subhub remote on ${s.name}${folder ? ` --in "${folder}"` : ""}`);
+    console.log(`Claude Code asks you once to allow this, for ${tilde(cwd)}. Answer it. When it shows that it's connected, press Ctrl+C: SubHub then keeps it running on its own.\n`);
+    const p = prep(bin, args), ignore = () => {}; process.on("SIGINT", ignore); spawnSync(p.cmd, p.args, { ...p.opts, cwd, env, stdio: "inherit" }); process.off("SIGINT", ignore); console.log("");
+    r = await keepRunning(s, bin, args, cwd);
+  }
+  if (r.problem) return fail(`${REACH[s.provider].what} said: ${r.problem}${/[.?!…]$/.test(r.problem) ? "" : "."} All it said: ${tilde(remoteLog(s.name))}`);
+  noteRemote(s.name, Object.assign(rec, r)); on(`. It works in ${tilde(cwd)}, until this computer restarts`);
+}
+async function remotePair(s) {
+  const r = await start(binFor("codex") || die(127, "Codex CLI isn't installed."), ["remote-control", "pair", "--json"], { env: remoteEnv(s), timeout: 60000 }), all = r.out.split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  let j = all.find((x) => x?.manualPairingCode); if (!j) try { j = JSON.parse(r.out.slice(r.out.indexOf("{"))); } catch {}
+  if (r.code === 0 && j?.manualPairingCode) console.log(`  ${s.name}: pairing code ${j.manualPairingCode}. In the ChatGPT app, open Remote and enter it by hand. It works for a short time; a new one: subhub remote pair ${s.name}`);
+  else { process.exitCode = 1; console.log(`  ${s.name}: no pairing code. Codex said: ${saidLast(r.err.trim() ? r.err : r.out)}`); }
+}
+async function remoteOff(s) {
+  const r = loadRemote()[s.name], say = (t) => console.log(`  ${s.name}: ${t}`); if (!r) return say("already off");
+  if (r.pid) {
+    if (ourPid(r)) { killTree(r.pid); for (let i = 0; i < 24 && alive(r.pid); i++) await sleep(250); if (alive(r.pid)) killTree(r.pid, "SIGKILL"); }
+  } else {
+    const p = s.provider || s.name.replace(/-\d+$/, ""), bin = binFor(p), x = bin && await start(bin, ["remote-control", "stop"], { env: remoteEnv({ provider: p, dir: s.dir }), timeout: 60000 });
+    if (x && x.code !== 0) { process.exitCode = 1; return say(`still on. ${REACH[p].what} said: ${saidLast(x.err.trim() ? x.err : x.out)}`); }
+  }
+  noteRemote(s.name, null); say("off");
+}
+async function cmdRemote(args) {
+  if ((+process.env.SUBHUB_DEPTH || 0) > 0) die(3, "loop guard: a sub can't open this computer to other devices.");
+  const i = args.indexOf("--in"), rest = [...args]; let folder = ""; if (i >= 0) { folder = path.resolve(expand(args[i + 1] || "")); if (!args[i + 1] || !isDir(folder)) die(2, `can't open the folder '${args[i + 1] || ""}'.`); rest.splice(i, 2); }
+  const [verb, ...names] = rest.filter((a) => !a.startsWith("--")), reg = await fresh(false);
+  if (!verb) {
+    const rows = reg.subs.map((s) => ({ name: s.name, account: s.email, ...remoteLook(s) }));
+    if (args.includes("--json")) { console.log(JSON.stringify(rows)); return; }
+    for (const r of rows) console.log(`${paint(BOLD, r.name.padEnd(10))} ${r.state === "on" ? `${paint(GREEN, "on")}, ${r.where}${r.folder ? ` (in ${tilde(r.folder)})` : ""}` : r.state === "stopped" ? `${paint(YELLOW, "stopped")}, turn it on again: subhub remote on ${r.name}${r.folder && r.folder !== DESK ? ` --in "${r.folder}"` : ""}` : r.state === "none" ? paint(DIM, `not possible: ${r.why}`) : `off (subhub remote on ${r.name})`}`);
+    if (!rows.length) console.log("No accounts yet. subhub status shows more."); return;
+  }
+  if (!["on", "off", "pair"].includes(verb)) die(2, "use: subhub remote, subhub remote on <sub…|all> [--in <folder>], subhub remote off <sub…|all>, or subhub remote pair <codex sub>.");
+  if (!names.length) die(2, `name the account, for example: subhub remote ${verb} ${reg.subs.find((s) => !noRemote(s))?.name || "claude-1"}${verb === "pair" ? "" : " (or all)"}`);
+  const known = loadRemote(), subs = names.includes("all") && verb !== "pair" ? reg.subs.filter((s) => (verb === "off" ? known[s.name] : isOn(s.name) && !noRemote(s) && (s.provider !== "cursor" || folder))) : names.map((n) => reg.subs.find((s) => s.name === n) || die(2, `unknown sub '${n}'. subhub status shows them.`));
+  if (!subs.length) console.log(verb === "off" ? "Nothing is on." : "No account here can do this.");
+  for (const s of subs) if (verb === "on") await remoteOn(s, folder); else if (verb === "off") await remoteOff(s); else if (s.provider !== "codex") die(2, `only Codex needs a pairing code. ${s.name}: subhub remote on ${s.name}`); else await remotePair(s);
 }
 
 // ---------------------------------------------------------------- engine copies: `subhub` on PATH (~/.subhub/bin) and the plugin copies agents load
@@ -2312,6 +2448,7 @@ switch (cmd) {
   case "jobs": await cmdJobs(rest); break;
   case "job": await cmdJob(rest); break;
   case "_run": { let j; try { j = await execJob(rest[0]); } catch (e) { j = jset(rest[0], { state: "failed", code: 1, ended: Date.now(), note: String(e.message || e) }); } process.exit(j.code ?? 1); }
+  case "_keep": keep(rest); break;
   case "_quota": { const s = loadReg().subs.find((x) => x.name === rest[0]), w = s && await agyQuota(s); if (w) { noteUsage(s.name, w, "quota"); limitFromUsage(s.name, w, "quota"); } break; }
   case "_models": await Promise.all(loadReg().subs.filter((x) => rest.includes(x.name)).map((s) => { const b = binFor(s.provider); return !b ? 0 : s.provider === "cursor" ? listCursorModels(b) : s.provider === "gemini" ? geminiWho(b, s.dir, true) : s.provider === "codex" ? codexModels(s, true) : 0; })); break;
   case "status": await cmdStatus(rest); break;
@@ -2320,7 +2457,7 @@ switch (cmd) {
     const i = rest.indexOf("--connect"), named = (i >= 0 ? rest[i + 1] : process.env.SUBHUB_CONNECT) || "";
     await cmdInstall({ want: named.split(/[\s,]+/).filter(Boolean), check: flags.includes("--check") }); break;
   }
-  case "uninstall": cmdUninstall(); break;
+  case "uninstall": await cmdUninstall(); break;
   case "check": await cmdCheck(rest); break;
   case "usage": await cmdUsage(rest); break;
   case "update": await cmdUpdate(rest); break;
@@ -2333,7 +2470,8 @@ switch (cmd) {
     break;
   }
   case "signin": await cmdSignin(rest); break;
-  case "remove": cmdRemove(rest[0]); break;
+  case "remote": await cmdRemote(rest); break;
+  case "remove": await cmdRemove(rest[0]); break;
   case "set": cmdSet(rest); break;
   case "on": case "off": await cmdOnOff(cmd === "on", rest[0]); break;
   case "config": console.log(`${CFG}:\n` + (pexist(CFG) ? fs.readFileSync(CFG, "utf8") : '(none yet: {"subs":{"<sub>":{"on":true,"use_for":"","model":"default","notes":""}},"order":[],"notes":"","statusline":false})')); break;

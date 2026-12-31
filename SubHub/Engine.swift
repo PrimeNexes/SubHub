@@ -47,11 +47,14 @@ struct Usage: Decodable, Equatable {
 /// Whether a signed-in account really works, learned from real runs and from `subhub check`.
 struct Health: Decodable, Equatable { var state: String; var reason: String?; var checked: Double?; var resets: Double?; var usable: Bool? }
 
+/// Whether this Mac can be reached through the account's own remote feature. state: on, off, stopped (its program ended) or none.
+struct Remote: Decodable, Equatable { var state: String; var why: String; var what: String; var `where`: String; var folder: String }
+
 /// An AI account that sub-agents run on (a "sub").
 struct Account: Decodable, Equatable, Identifiable {
     var name: String; var provider: String; var folder: String?; var email: String; var label: String; var state: String; var on: Bool
     var use_for: String?; var use_for_default: String?; var model: String?; var notes: String?
-    var health: Health?; var usage: Usage?
+    var health: Health?; var usage: Usage?; var remote: Remote?
     var id: String { name }
 
     enum Mood { case good, untested, waiting, broken, off }
@@ -247,7 +250,7 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
 
     /// Changes when a terminal or an agent changed the settings, the accounts or the jobs, so the window follows.
     private func filesStamp() -> String {
-        ["config.json", "registry.json", "usage.json", "jobs", "bin/subhub.mjs"].map { f in
+        ["config.json", "registry.json", "usage.json", "remote.json", "jobs", "bin/subhub.mjs"].map { f in
             ((try? FileManager.default.attributesOfItem(atPath: home + "/.subhub/" + f))?[.modificationDate] as? Date).map { String($0.timeIntervalSince1970) } ?? "-"
         }.joined(separator: "|")
     }
@@ -344,13 +347,14 @@ func run(_ exe: String, _ args: [String], timeout: Double = 60) async -> RunResu
         }
     }
     /// Sign-ins are interactive: they run in Terminal, where the user sees the command first.
-    func signIn(_ args: [String]) {
-        let cmd = ([engine, "signin"] + args).map(q).joined(separator: " "), path = home + "/.subhub/signin.command"
-        let text = "#!/bin/sh\nclear\nprintf '%s\\n\\n' \(q("SubHub runs: subhub signin " + args.joined(separator: " ")))\n\(cmd)\nprintf '\\n%s\\n' 'You can close this window and go back to SubHub.'\n"
+    func signIn(_ args: [String]) { inTerminal(["signin"] + args) }
+    func inTerminal(_ args: [String]) {
+        let cmd = ([engine] + args).map(q).joined(separator: " "), path = home + "/.subhub/signin.command"
+        let text = "#!/bin/sh\nclear\nprintf '%s\\n\\n' \(q("SubHub runs: subhub " + args.joined(separator: " ")))\n\(cmd)\nprintf '\\n%s\\n' 'You can close this window and go back to SubHub.'\n"
         do {
             try text.write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        } catch { message = Said(key: "signin", text: "Couldn't open Terminal for the sign-in: \(error.localizedDescription)") }
+        } catch { message = Said(key: "signin", text: "Couldn't open Terminal: \(error.localizedDescription)") }
     }
 }

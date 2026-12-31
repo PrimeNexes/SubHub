@@ -31,6 +31,14 @@ if (a[0] === "plugin") {
   if (tool === "agy" && a[1] === "uninstall") rm(".gemini", "config", "plugins", "subhub");
   process.exit(0);
 }
+if (a[0] === "remote-control" || a[0] === "worker") {   // each vendor's remote feature: claude's and cursor's keep running, codex's and agy's start a daemon
+  fs.appendFileSync(path.join(home, "remote-calls.log"), JSON.stringify([tool, ...a, process.env.CODEX_HOME || process.env.CLAUDE_CONFIG_DIR || "", process.env.ANTHROPIC_API_KEY || ""]) + "\\n");
+  if (tool === "claude" && fs.existsSync(path.join(home, "asks"))) { console.log("Trust " + process.cwd() + "? [y/N]"); process.exit(1); }
+  if (tool === "claude" && fs.existsSync(path.join(home, "refuses"))) { console.error("Error: You must be logged in to use Remote Control."); process.exit(1); }
+  if (a[1] === "pair") console.log(JSON.stringify({ pairingCode: "long", manualPairingCode: "AB12-CD34" }));
+  if (tool === "codex" || tool === "agy") process.exit(0);
+  console.log("Open https://claude.ai/code/session_1?x=1"); setTimeout(() => {}, 60000); await new Promise(() => {});
+}
 if (tool !== "claude") process.exit(1);
 const who = JSON.parse(fs.readFileSync(path.join(dir, "who.json"), "utf8"));
 if (a[0] === "auth" && process.env.STANDIN_SLOW) await new Promise((r) => setTimeout(r, +process.env.STANDIN_SLOW));
@@ -456,6 +464,28 @@ const CHECKS = {
     await go([["run_command", { command: `node -e "console.log('y'.repeat(50000))"` }]]); ok(/only the last 20000 of 5000\d characters/.test(got[0]), "a cut command output says so", got[0].slice(0, 100));
     srv.close();
   },
+};
+
+CHECKS["remote"] = async (ok) => {
+  const H = home(), sub = (name, provider, dir = "") => ({ name, provider, dir, email: name + "@x.com", org: "o", label: provider, state: "ok" }), at = (...p) => path.join(H, ...p), calls = () => (rd(at("remote-calls.log")) || "").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  mk(at(".subhub", "registry.json"), JSON.stringify({ refreshed: Date.now(), subs: [sub("claude-1", "claude"), sub("codex-1", "codex"), sub("codex-2", "codex", at("cx2")), sub("cursor-1", "cursor"), sub("gemini-1", "gemini"), sub("gemini-2", "gemini", at("g2")), sub("ollama-1", "ollama")] }));
+  const rec = () => json(at(".subhub", "remote.json")), look = async () => Object.fromEntries(JSON.parse((await sh(H, ["remote", "--json"])).out).map((x) => [x.name, x])), alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let r = await sh(H, ["remote", "on", "claude-1"], { env: { SUBHUB_DEPTH: "1" } }); ok(r.code === 3 && !calls().length, "a sub can't turn it on", r.out + r.err);
+  mk(at("asks"), ""); r = await sh(H, ["remote", "on", "claude-1"]); ok(r.code === 1 && /Run it in a terminal: subhub remote on claude-1/.test(r.out) && !rd(at(".subhub", "remote.json")), "Claude Code's first question goes to the user", r.out + r.err); fs.rmSync(at("asks"));
+  mk(at("refuses"), ""); r = await sh(H, ["remote", "on", "claude-1"]); ok(r.code === 1 && /must be logged in/.test(r.out) && !rd(at(".subhub", "remote.json")), "a refusal is passed on, and nothing counts as on", r.out + r.err); fs.rmSync(at("refuses"));
+  r = await sh(H, ["remote", "on", "claude-1"], { env: { ANTHROPIC_API_KEY: "k", CLAUDECODE: "1" } }); const pid = rec()["claude-1"]?.pid;
+  ok(r.code === 0 && /on, as .*claude-1\. Open https:\/\/claude\.ai\/code\/session_1\?x=1/.test(r.out) && alive(pid) && calls().at(-1).at(-1) === "", "Claude Code: on, still running after subhub ended, without the caller's key", r.out + r.err);
+  ok(/subhub status/.test(rd(at(".subhub", "remote", "AGENTS.md"))) && !fs.existsSync(at(".claude", "CLAUDE.md")), "it starts in SubHub's own folder, with a note on managing SubHub, and the user's CLAUDE.md isn't touched");
+  const n = calls().length; r = await sh(H, ["remote", "on", "claude-1"]); ok(r.code === 0 && /already on/.test(r.out) && calls().length === n && (await look())["claude-1"].state === "on", "on twice starts one", r.out + r.err);
+  const all = rec(); mk(at(".subhub", "remote.json"), JSON.stringify({ ...all, "claude-1": { ...all["claude-1"], pid: process.pid, born: all["claude-1"].born - 60000 } })); ok((await look())["claude-1"].state === "stopped", "a process id that another program has now doesn't count");
+  mk(at(".subhub", "remote.json"), JSON.stringify(all)); r = await sh(H, ["remote", "off", "claude-1"]); ok(r.code === 0 && !alive(pid) && !rec()["claude-1"], "off ends it", r.out + r.err);
+  r = await sh(H, ["remote", "on", "codex-2"]); ok(r.code === 0 && /pairing code AB12-CD34/.test(r.out) && calls().filter((c) => c[2] === "start").every((c) => c.at(-2) === at("cx2")), "Codex: on for the account's own folder, with a pairing code", r.out + r.err);
+  r = await sh(H, ["remote", "off", "all"]); ok(r.code === 0 && calls().at(-1).slice(0, 3).join() === "codex,remote-control,stop" && calls().at(-1).at(-2) === at("cx2"), "off all stops only what is on", r.out + r.err);
+  r = await sh(H, ["remote", "on", "gemini-1", "gemini-2", "ollama-1"]); ok(r.code === 1 && /gemini-1: on/.test(r.out) && /gemini-2: not on/.test(r.out) && /Ollama has no/.test(r.out) && calls().at(-1)[3] === "--name", "Antigravity: the default account only; Ollama can't", r.out + r.err);
+  r = await sh(H, ["remote", "on", "cursor-1"]); ok(r.code === 1 && /--in <folder>/.test(r.out), "Cursor asks for a repository", r.out + r.err);
+  const W = at("my repo"); fs.mkdirSync(W); const git = (...x) => new Promise((d) => spawn("git", x, { cwd: W, stdio: "ignore" }).on("close", d)); await git("init", "-q"); await git("remote", "add", "origin", "https://x.com/r.git");
+  r = await sh(H, ["remote", "on", "cursor-1", "--in", W]); const p2 = rec()["cursor-1"]?.pid; ok(r.code === 0 && alive(p2) && calls().at(-1).includes(W), "and serves it", r.out + r.err);
+  await sh(H, ["uninstall"]); ok(!alive(p2) && Object.keys(rec()).length === 0, "uninstall turns all of it off");
 };
 
 let failures = 0, passed = 0;

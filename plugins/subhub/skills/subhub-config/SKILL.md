@@ -38,6 +38,14 @@ The user runs sign-ins in a terminal: they open a browser.
 
 Leave out the text to clear a setting. They are kept in `~/.subhub/config.json` (`subhub config` shows it) and apply from the next job.
 
+## From another device
+Claude Code, Codex, Cursor and Antigravity each have a remote feature of their own. `subhub remote on <sub>` turns it on for that account. The user then opens that vendor's app or web page anywhere, starts an agent on this computer, and asks it to run `subhub` for them.
+
+- One account is enough to manage all of SubHub on a computer. Do it once on each computer; with the same account they all show in one place.
+- `subhub remote` shows which are on and where to open them, `subhub remote off <sub>` turns one off, and `subhub remote pair <codex sub>` gives a new code for the ChatGPT app.
+- `--in <folder>` picks the folder. Cursor needs it: a git repository with a remote.
+- Run it only when the user asks: whoever is signed in to that account can then start agents on this computer. Claude Code asks a question the first time, so the user runs that one in a terminal.
+
 ## Does it work?
 - Every real job teaches SubHub whether a sub works, at no cost. A sub at its limit is skipped until its reset time.
 - `subhub check [sub…]` tests now: free checks first, then one tiny prompt where those can't tell. That uses a little of the sub's usage, so run it only when the user asks.

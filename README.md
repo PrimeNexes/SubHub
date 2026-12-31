@@ -204,6 +204,38 @@ subhub signin gemini --new
 
 **More than one Antigravity account.** `agy` keeps one sign-in per computer, in the system keyring. A second Google account gets its own folder, `~/.subhub/accounts/gemini-N`. SubHub runs `agy --gemini_dir <folder>` and makes agy keep that sign-in in a file there instead of the keyring. After the sign-in it checks that the first account's keyring entry is unchanged (macOS: its modified date, never its contents) and that gemini-1 still reports its own email. Models, usage, runs and follow-ups of each account all use its own folder.
 
+## From anywhere, and on several PCs
+
+Claude Code, Codex, Cursor and Antigravity each have a remote feature: you start and steer an agent on your computer from their app or web page. SubHub turns it on for the account you choose:
+
+```sh
+subhub remote on claude-1       # or several, or all
+subhub remote                   # which are on, and where to open them
+subhub remote off claude-1
+```
+
+Then, on your phone or another PC, open that account's app, pick the computer and ask in plain words: "Which subs are at their limit?", "Turn claude-2 off", "Have codex-1 review ~/code/app". The agent runs on the computer you picked, so it runs `subhub` there.
+
+**Several PCs:** install SubHub and run `subhub remote on` on each one. With the same account on each, one app shows them all. One account is enough to manage all of SubHub on a computer, including the other accounts.
+
+| Account | Turns on | Open it at | Needs |
+|---|---|---|---|
+| Claude Code | [Remote Control](https://code.claude.com/docs/en/remote-control) | claude.ai/code, or the Code tab of the Claude app | A Pro, Max, Ultra, Team or Enterprise plan. It asks you once, in a terminal |
+| Codex | [`codex remote-control`](https://learn.chatgpt.com/docs/developer-commands), which OpenAI marks experimental | Remote in the ChatGPT app, with the pairing code SubHub prints | A recent Codex CLI. On a Mac or Windows PC, OpenAI's documented way is the ChatGPT desktop app |
+| Cursor | [My Machines](https://cursor.com/docs/cloud-agent/self-hosted/my-machines) | cursor.com/agents, under "Run in" | `--in <folder>`: a git repository with a remote. It works only for that repository |
+| Antigravity | [Remote Control](https://antigravity.google/docs/remote-control/) | antigravity.google.com, or the Antigravity app | The default sign-in: there is one connection per computer. Not for Gemini Enterprise |
+
+Ollama has no such feature. Use any other account to reach its computer.
+
+**Good to know:**
+- Whoever is signed in to that account can start agents on this computer. Turn it on only for accounts that are yours, and use two-step sign-in.
+- The connection runs through the vendor, under its terms. SubHub opens no port and runs no server of its own.
+- The computer has to be on, awake and online. After a restart, turn Claude Code, Codex and Cursor on again; Antigravity starts with your sign-in.
+- Without `--in`, Claude Code starts in `~/.subhub/remote`, which has a short note that tells the agent how to manage SubHub.
+- There is no page that shows all PCs' settings side by side: you ask the agent on each one.
+- A sub can't turn this on. Your agent asks you first (except in Cursor, whose entry covers every `subhub` command).
+- **What has been tested:** turning each one on and off against stand-ins. With the real Claude Code and Codex, only that a refusal is reported properly. A real connection hasn't been tried yet.
+
 ## Settings
 
 ```sh
